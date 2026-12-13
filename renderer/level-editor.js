@@ -33,7 +33,7 @@ import { moveHandle } from './viewer/level-handles.js';
 import { projectGeometry, projectsLevel, regionFollowsLevels, projectionIsEmpty, staleStudyLevels } from './data/level-projection.js';
 import {
   toLabelRecord, recordLevels, recordComment, normalizeComment, labelFileName, appVersion, recordFlags, withRecordFlags,
-  isPlainRecord,
+  isPlainRecord, recordHeadModels,
 } from './data/label-record.js';
 import { cleanFlags, sameFlagList } from './data/flags.js';
 import { levelContours } from './data/contours.js';
@@ -236,7 +236,10 @@ export async function enterLevelEditor(studyId) {
       try {
         const record = await loadLabelRecord(study.labelFile);
         // (spec §3.3) The record on disk is the source of the comment; the study's labelComment is only its display copy.
-        if (record) saved = { file: study.labelFile, levels: recordLevels(record), comment: recordComment(record) };
+        // (Plan 2026-12-12 Task 2, P23) `heads` lets openEditor re-key a record written against an older model run.
+        if (record) {
+          saved = { file: study.labelFile, levels: recordLevels(record), comment: recordComment(record), heads: recordHeadModels(record) };
+        }
       } catch (error) {
         // Opened as if there were no record; Save writes the same file name again.
         showToast(`Could not read the label record: ${error.message}`);

@@ -277,6 +277,21 @@ export function pointsWithin(code, a, b, tolerance = 2) {
   });
 }
 
+/**
+ * (Plan 2026-12-12 Task 2; HW25's frame guard) The points of a level's geometry, in pointKeys order: absent parts
+ * skipped, never a radius (a femoral head gives its centre only, never its rim). [] for null geometry. A fresh array
+ * of copied points. Pure.
+ * @returns {Pt[]}
+ */
+export function levelPoints(code, geometry) {
+  if (geometry == null) return [];
+  return pointsOf(code)
+    .filter(([key]) => key !== 'radius')
+    .map(([, at]) => at(geometry))
+    .filter(isPoint)
+    .map(copyPoint);
+}
+
 const BADGES = new Map([
   ['segmented', { className: 'badge badge-seg', label: 'Segmented' }],
   ['edited', { className: 'badge badge-ok', label: 'Edited' }],
@@ -485,6 +500,131 @@ function snapshot(levels) {
 
 const HEADS = ['FH1', 'FH2'];
 
+// ---------- matching femoral heads by where they came from (plan 2026-12-12 Task 2, ruling P23) ----------
+
+// A head circle `{ center, radius }` that can take part in a match: a numeric centre and a finite radius.
+const usableDisc = circle => Boolean(circle) && isPoint(circle.center) && Number.isFinite(circle.radius);
+const centreDistance = (a, b) => Math.hypot(a.center[0] - b.center[0], a.center[1] - b.center[1]);
+// Two total distances closer than this are a tie (they differ only by the order the sums were taken in).
+const TIE_EPS = 1e-9;
+
+// Whether index list `a` comes before `b`: compared position by position, a smaller pool index first and no match last.
+function earlierList(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i] ?? Infinity;
+    const y = b[i] ?? Infinity;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+
+/**
+ * Pair reference circles with pool circles, all at once. `pool` and `refs` are arrays of `{ center, radius }` (a stored
+ * `[x, y, r]` slot is read into that form first, by the caller). Returns, for each reference, the index of the pool
+ * circle it is matched to, or null. A pair counts only when the two centres lie within the larger of the two radii.
+ * Among every one-to-one matching it keeps the one with the most pairs, then the smallest total centre distance, then
+ * the earliest in reference order and pool order (the index lists compared position by position, no match last).
+ * Brute force: there are at most two of each. Never mutates its inputs.
+ * @returns {(number|null)[]}
+ */
+export function matchHeads(pool, refs) {
+  const circles = Array.isArray(pool) ? pool : [];
+  const references = Array.isArray(refs) ? refs : [];
+  const distance = references.map(ref => circles.map((circle) => {
+    if (!usableDisc(ref) || !usableDisc(circle)) return null;
+    const d = centreDistance(ref, circle);
+    return d <= Math.max(ref.radius, circle.radius) ? d : null;
+  }));
+  const current = references.map(() => null);
+  const used = new Set();
+  let best = null;
+  const consider = () => {
+    let pairs = 0;
+    let total = 0;
+    current.forEach((j, i) => { if (j !== null) { pairs += 1; total += distance[i][j]; } });
+    const better = !best || pairs > best.pairs || (pairs === best.pairs && (total < best.total - TIE_EPS
+      || (Math.abs(total - best.total) <= TIE_EPS && earlierList(current, best.list))));
+    if (better) best = { pairs, total, list: [...current] };
+  };
+  const walk = (i) => {
+    if (i === references.length) { consider(); return; }
+    walk(i + 1);
+    for (let j = 0; j < circles.length; j += 1) {
+      if (used.has(j) || distance[i][j] === null) continue;
+      used.add(j);
+      current[i] = j;
+      walk(i + 1);
+      current[i] = null;
+      used.delete(j);
+    }
+  };
+  walk(0);
+  return best.list;
+}
+
+// A stored `[x, y, r]` slot as `{ center, radius }`, read the way circleFrom reads it, or null.
+const slotDisc = (slot) => {
+  const circle = circleFrom(slot);
+  return circle && { center: circle.center, radius: circle.radius };
+};
+
+/**
+ * (Plan 2026-12-12 Task 2) Whether a label record's heads were written against this stored result: `heads` from
+ * `recordHeadModels` (label-record.js), `stored` a study-shaped geometry. True when `stored.femoral_circles` is an array
+ * and, for slot k (FH1 = 0), a `segmented` head's circle and an `edited` head's model circle equal the slot (centre
+ * and radius within 1e-6), and a `manual` head's slot holds no circle. Any other state (hidden, not placed, no head)
+ * needs nothing. Every record Save edits writes is in step with the model it was edited against.
+ */
+export function headsInStep(heads, stored) {
+  const slots = stored?.femoral_circles;
+  if (!Array.isArray(slots)) return false;
+  return HEADS.every((code, k) => {
+    const head = heads?.[code];
+    const slot = slotDisc(slots[k]);
+    const equals = circle => Boolean(circle && slot) && sameGeometry(circle, slot);
+    if (head?.state === 'segmented') return equals(head.circle);
+    if (head?.state === 'edited') return equals(head.modelCircle);
+    if (head?.state === 'manual') return slot === null;
+    return true;
+  });
+}
+
+// The circle a saved head came from, for the re-key: segmented and manual heads their own, an edited one its model
+// circle (else its own), a hidden or unplaced one none.
+function headReference(head) {
+  if (head?.state === 'segmented' || head?.state === 'manual') return head.circle ?? null;
+  if (head?.state === 'edited') return head.modelCircle ?? head.circle ?? null;
+  return null;
+}
+
+// (Plan 2026-12-12 Task 2, ruling P23) A record written against an older model result names its heads by that run's
+// order; the editor reads the model's heads by slot. So a saved record that is not in step with `modelGeometry` has
+// its heads moved to the slots of the model circles they came from (matchHeads), each matched head taking the matched
+// slot and every other saved head keeping its own code when that slot is free, else the free one. With no `heads`, no
+// model or a record in step, `saved` is returned as it is.
+function rekeySavedHeads(saved, modelGeometry) {
+  if (!saved?.heads || !modelGeometry || headsInStep(saved.heads, modelGeometry)) return saved;
+  const slots = Array.isArray(modelGeometry.femoral_circles) ? modelGeometry.femoral_circles : [];
+  const pool = HEADS.map((_, k) => ({ k, circle: slotDisc(slots[k]) })).filter(({ circle }) => circle);
+  const refs = HEADS.map(code => ({ code, circle: headReference(saved.heads[code]) })).filter(({ circle }) => circle);
+  const matched = matchHeads(pool.map(({ circle }) => circle), refs.map(({ circle }) => circle));
+  const target = {};
+  refs.forEach(({ code }, i) => { if (matched[i] !== null) target[code] = HEADS[pool[matched[i]].k]; });
+  const taken = new Set(Object.values(target));
+  for (const code of HEADS) {
+    if (target[code] || (!saved.heads[code] && !saved.levels?.[code])) continue;
+    const next = taken.has(code) ? HEADS.find(head => !taken.has(head)) : code;
+    target[code] = next;
+    taken.add(next);
+  }
+  const { FH1: _fh1, FH2: _fh2, ...others } = saved.levels ?? {};
+  const levels = { ...others };
+  for (const [from, to] of Object.entries(target)) {
+    if (saved.levels?.[from]) levels[to] = saved.levels[from];
+  }
+  return { ...saved, levels };
+}
+
 // `study.geometry.femoral_circles` is a compact array of [x, y, r]: a film whose Head 1 is hidden and Head 2 placed
 // stores one circle at slot 0, which levelsFromGeometry reads as FH1 (R9), and no circle there carries a rim. With a
 // saved record each study circle is matched to the head whose recorded circle it equals (centre and radius), and
@@ -538,9 +678,14 @@ function mergeCentroids(fromStudy, saved) {
  * disk converted to `{ file, levels }` (levels keyed by code with `{visible, source, geometry}`), or null;
  * with it, the study's femoral circles are matched to the heads by value, not by slot, and a match takes the
  * record's geometry, rim included (assignHeads).
+ * (Plan 2026-12-12 Task 2, ruling P23) `saved.heads` is optional: the record's `recordHeadModels`. With it and a
+ * `modelGeometry` the record is not in step with (headsInStep), the saved heads are first re-keyed to the slots of
+ * the model circles they came from (rekeySavedHeads), and the re-keyed entries serve geometry, `visible`, `source` and
+ * the baseline. A record written in step, and a `saved` without `heads`, open as before.
  * @returns {LevelEditor}
  */
-export function openEditor({ study, region, modelGeometry, saved }) {
+export function openEditor({ study, region, modelGeometry, saved: given }) {
+  const saved = rekeySavedHeads(given, modelGeometry);
   const fromStudy = mergeCentroids(assignHeads(levelsFromGeometry(study?.geometry), saved), saved);
   const model = levelsFromGeometry(modelGeometry);
   const defaults = filmTypeDefaults(region);

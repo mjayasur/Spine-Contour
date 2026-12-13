@@ -1505,7 +1505,49 @@ test('Fix wave 2: Edit on a film holding one circle the record calls Head 2 comm
     await settle();
     assert.equal(commits.length, 0, 'no heal');
     assert.equal(studyOf(study.id).reviewedAt, study.reviewedAt, 'the Reviewed mark survives');
-    assert.equal(unsavedCount(getState().levelEditor), 0);
+    const opened = getState().levelEditor;
+    assert.equal(unsavedCount(opened), 0);
+    // (Plan 2026-12-12 Task 2) The record is in step with the model (a hidden Head 1, a placed Head 2 whose slot holds
+    // no model circle), so the heads are not re-keyed: Head 1 stays hidden and Head 2 stays the placed circle.
+    assert.equal(opened.levels.FH1.visible, false, 'Head 1 stays hidden');
+    assert.equal(opened.levels.FH1.geometry, null);
+    assert.equal(levelState(opened.levels.FH2, opened.model.FH2), 'manual', 'Head 2 stays placed by hand');
+    assert.deepEqual(opened.levels.FH2.geometry.center, [140, 400]);
+  }));
+});
+
+// (Plan 2026-12-12 Task 2, ruling P23) A record saved against an older run that listed the heads the other way round
+// (a re-run that could not rewrite the file): Edit re-keys the record's heads to the stored result's slots, so the
+// untouched head reads Segmented and only the hand head reads Edited, against the circle it was edited from.
+test('Edit re-keys a stale record\'s heads to the stored result\'s slots', async () => {
+  const id = 'SP-9587';
+  const oldRun = { ...lumbarGeometry(), femoral_circles: [[135, 512, 32], [120, 520, 30]] };
+  let old = openEditor({ study: { id, geometry: oldRun }, region: 'lumbar', modelGeometry: oldRun, saved: null });
+  old = setLevelGeometry(old, 'FH1', { center: [140, 510], radius: 32, rim: null });
+  const study = segmentedFilm(id, {
+    reviewedAt: null, labelFile: `lumbar_${id.slice(3)}.label.json`,
+    geometry: { ...lumbarGeometry(), femoral_circles: [[120, 520, 30], [140, 510, 32]] },
+  });
+  const record = toLabelRecord({
+    editor: old, study, image: { file: 'x', sha256: SHA, width: IMAGE.width, height: IMAGE.height },
+    model: { name: 'unet', version: 'onnx-1a2b3c' }, savedAt: '2026-12-01T09:00:00.000Z',
+  });
+  assert.equal(record.femoral_heads[0].state, 'edited', 'precondition: Head 1 edited against the old run');
+  const commits = [];
+  wire(commits, NO_FILM, { getPrediction: snapshotOf(lumbarGeometry()) });
+  const bridge = labelBridge();
+  bridge.spineContour.loadLabelRecord = async () => structuredClone(record);
+  await withBridge(bridge, () => withStore(study, async () => {
+    await enterLevelEditor(study.id);
+    await settle();
+    const opened = getState().levelEditor;
+    assert.equal(commits.length, 0, 'no heal');
+    assert.deepEqual(opened.levels.FH1.geometry.center, [120, 520]);
+    assert.equal(levelState(opened.levels.FH1, opened.model.FH1), 'segmented');
+    assert.deepEqual(opened.levels.FH2.geometry.center, [140, 510]);
+    assert.equal(levelState(opened.levels.FH2, opened.model.FH2), 'edited');
+    assert.deepEqual(opened.model.FH2.center, [135, 512]);
+    assert.equal(unsavedCount(opened), 0);
   }));
 });
 
