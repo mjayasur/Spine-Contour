@@ -152,9 +152,11 @@ Calibration screen remembering a scale for the study. The import goes in this or
 7. The label records' flags are brought in line with the studies, as below.
 
 When the import ends, the toast reads like `Imported 10 studies, merged 2, flagged 2, skipped 3 (already in the
-library: a, b; being edited: c)`; `flagged N` shows only when films gained flags. A film whose file in the bundle was
-damaged or gone by the time it was placed, or whose scale reference was refused, is counted there too, under
-`malformed`: nothing of it was written and the import went on with the others (S38). After it, when they apply:
+library: a, b; being edited: c)`; `flagged N` shows only when films gained flags. A film to add whose file in the
+bundle was damaged or gone by the time it was placed, or whose scale reference was refused, is counted there too, under
+`malformed`: nothing of it was written and the import went on with the others (S38). A film to merge in the same case
+is named under `not merged` with the reason `its files could not be placed` (below): nothing of it was written, so it
+keeps its own stored result. After the counts, when they apply:
 
 - `· 1 back in To Review`: merged films that lost their review mark (see "Review marks" below).
 - `· 1 conflict settled: kept the newer level` (or `kept this library's`, `kept the bundle's`, as chosen): levels edited
@@ -340,8 +342,10 @@ saves.
 Adds nothing and merges nothing, with one exception (HW15). The second import matches every film by its content, finds
 that merging it again would change nothing (its levels, visibility, comment, mark, review reason and flags are already
 the merge's, and its stored result is already the bundle's when that was the base), and ends with `Nothing to import:
-already in the library: …` and no prompt, whichever boxes the first import had ticked. The same holds for a bundle
-exported from the library you are importing into. The exception is a study that came with no film, no model result, no
+already in the library: …` and no prompt, whether or not `Model results from the bundle` was ticked the first time.
+Every import starts with the default boxes, so a box left unticked the first time brings its part in now: the second
+import shows a prompt (for example `1 to merge.` or `1 flags only.`) rather than `Nothing to import`. The same holds for
+a bundle exported from the library you are importing into. The exception is a study that came with no film, no model result, no
 image scale and no label record (an unsegmented film whose file had moved when the bundle was written): nothing in the
 bundle identifies it, and a file name alone never matches (B4), so it is added again each time the bundle is imported.
 To bring a later edit across, export again from the computer where you made it; the merge above brings its hand levels

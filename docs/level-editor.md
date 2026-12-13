@@ -556,7 +556,8 @@ FAILED card go, and Mark reviewed is enabled. The pill is Needs review's tint wi
 means no model ran). A Hand-placed film sorts after Needs review and before Segmented, counts as TO REVIEW in the
 Studies summary, and Mark reviewed turns it Reviewed; Unmark reviewed returns it to Hand-placed. A later failed re-run
 reads Failed again, and a successful re-run makes it a model result again (since 2026-12-12, HW6): every level placed
-by hand keeps its place and stays `manual` in the rewritten record, the levels never placed come from the model, and
+by hand keeps its place and is written against the new model in the rewritten record, as `edited` with the new model's
+`model_corners` (`manual` where the model still has none for that level), the levels never placed come from the model, and
 that unreviews a reviewed film, since levels appeared that its reviewer never saw. A film whose placed levels were never
 saved is skipped as unsaved instead (see "Entering and leaving"). A demo study never reads Hand-placed. A projection that measures nothing (a cervical or full-spine
 reading with no anterior side, R7) is not committed, so a film stays Failed until one is. Taking every level off again
