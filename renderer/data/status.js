@@ -194,9 +194,13 @@ export const REVIEW_NOTHING = 'Nothing to review yet';
 export const REVIEW_RUNNING = 'Wait for the segmentation to finish';
 export const REVIEW_PENDING = 'Wait for measurements to finish updating';
 export const REVIEW_FAILED = 'Rerun segmentation after the failed attempt';
-// (Plan 2026-12-12 Task 6, P19) flagsRefusal's sentence (renderer/study-flags.js): the Analysis screen's actions and
-// the Calibration screen's study update all wait out a bundle import with it.
-export const REVIEW_IMPORTING = 'Wait for the import to finish.';
+// (Plan 2026-12-12 Task 6, P19) The one text a bundle import's lock gives (the final review, FW-11): the Analysis
+// screen's actions, the Calibration screen's study update, the Find tab and flagsRefusal (renderer/study-flags.js) all
+// wait out an import with it. As a title or a note it has no closing period, like its siblings; a toast adds one
+// (`${REVIEW_IMPORTING}.`).
+export const REVIEW_IMPORTING = 'Wait for the import to finish';
+// (Final review FW-10) The same for a bundle export, which holds the flags lock too.
+export const WAIT_FOR_EXPORT = 'Wait for the export to finish';
 
 // Why the Mark reviewed button is disabled, or null when it is enabled (spec 8.3). In the order the
 // screen would otherwise contradict itself: a demo is never saved whatever else is true; a study

@@ -697,13 +697,17 @@ function skipSummary(skipped) {
   return reasons.filter(reason => byReason.has(reason)).map(reason => `${reason}: ${byReason.get(reason).join(', ')}`).join('; ');
 }
 
-// ` · <n> <label>: a (reason), b (reason)`, five names then `, …`; '' for an empty list.
+// ` · <n> <label>: a (reason), b (reason)`, `listed` names then `, …` (five by default; Infinity names them all); '' for
+// an empty list.
 const LISTED = 5;
-function namedClause(list, label) {
+function namedClause(list, label, listed = LISTED) {
   if (!Array.isArray(list) || list.length === 0) return '';
-  const names = list.slice(0, LISTED).map(({ fileName, reason }) => `${fileName} (${reason})`);
-  return ` · ${list.length} ${label}: ${names.join(', ')}${list.length > LISTED ? ', …' : ''}`;
+  const names = list.slice(0, listed).map(({ fileName, reason }) => `${fileName} (${reason})`);
+  return ` · ${list.length} ${label}: ${names.join(', ')}${list.length > listed ? ', …' : ''}`;
 }
+// (The final review's ruling, reversing the five-name cap here) Every film whose bundle levels were refused is named, as
+// skipSummary names every skip: each is a film the person has to check.
+const refusedClause = list => namedClause(list, 'without the bundle\'s levels', Infinity);
 
 // What the conflict clause says each choice kept (P21).
 const KEPT = { newer: 'the newer level', library: 'this library\'s', bundle: 'the bundle\'s' };
@@ -711,9 +715,10 @@ const KEPT = { newer: 'the newer level', library: 'this library\'s', bundle: 'th
 /**
  * The toast an import ends with (spec §5.8, plan 2026-12-12 Task 9): `Imported 10 studies, merged 2, skipped 3
  * (already in the library: a, b; being edited: c)`, `flagged F` after the merged count when above 0, then, each only
- * when present: the films back in To Review, the conflicts the choice settled, the films not merged and those without
- * the bundle's levels (`{ fileName, reason }` each, five named), the studies that came without a film, the touched
- * films whose label record could not take their flags (ruling 14) and where an import stopped (ruling S19).
+ * when present: the films back in To Review, the conflicts the choice settled, the films not merged (`{ fileName,
+ * reason }` each, five named) and those without the bundle's levels (each named), the studies that came without a film,
+ * the touched films whose annotation file could not take their flags (ruling 14; final review FW-12) and where an import
+ * stopped (ruling S19).
  */
 export function importMessage({
   added, merged, flagged = 0, unreviewed = 0, conflicts = 0, choice = 'newer', notMerged = [], bundleLevelsRefused = [],
@@ -724,9 +729,9 @@ export function importMessage({
   if (unreviewed > 0) text += ` · ${unreviewed} back in To Review`;
   if (conflicts > 0) text += ` · ${conflicts} ${plural(conflicts, 'conflict', 'conflicts')} settled: kept ${KEPT[choice] ?? KEPT.newer}`;
   text += namedClause(notMerged, 'not merged');
-  text += namedClause(bundleLevelsRefused, 'without the bundle\'s levels');
+  text += refusedClause(bundleLevelsRefused);
   if (withoutFilm.length > 0) text += ` · ${withoutFilm.length} without film (${withoutFilm.join(', ')})`;
-  if (recordsFailed > 0) text += ` · the label record could not be updated for ${recordsFailed} ${plural(recordsFailed, 'film', 'films')}`;
+  if (recordsFailed > 0) text += ` · the annotation file could not be updated for ${recordsFailed} ${plural(recordsFailed, 'film', 'films')}`;
   if (stoppedAt) text += ` · stopped at ${stoppedAt.fileName}: ${stoppedAt.message} Import the bundle again to continue.`;
   return text;
 }
@@ -738,5 +743,5 @@ export function importMessage({
 export function nothingToImportMessage(plan) {
   const reasons = skipSummary(plan.skip);
   const text = reasons === '' ? 'Nothing to import' : `Nothing to import: ${reasons}`;
-  return text + namedClause(plan.bundleLevelsRefused, 'without the bundle\'s levels');
+  return text + refusedClause(plan.bundleLevelsRefused);
 }

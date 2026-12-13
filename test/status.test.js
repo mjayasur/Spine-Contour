@@ -221,7 +221,7 @@ test('reviewBlockedReason: demo, then running, then nothing to review, then pend
 // (Plan 2026-12-12 Task 6, P19) Mark reviewed waits out a bundle import, whatever else holds; a demo still says it is
 // never saved.
 test('reviewBlockedReason refuses during an import, after the demo check', () => {
-  assert.equal(REVIEW_IMPORTING, 'Wait for the import to finish.');
+  assert.equal(REVIEW_IMPORTING, 'Wait for the import to finish', 'a title and a note: no closing period (final review FW-11)');
   assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, importing: true }), REVIEW_IMPORTING);
   assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', measurements: null }, importing: true }), REVIEW_IMPORTING);
   assert.equal(reviewBlockedReason({ study: { id: 'SP-0042', source: 'demo', ...CLEAN }, importing: true }), REVIEW_DEMO);

@@ -380,7 +380,7 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     // (Plan 2026-12-12 Task 6, P19) A bundle import may rewrite this film's levels, its stored result and its annotation
     // file: no run starts while one is in progress. Not a failure, so no failure mark.
     if (getState().flagsBusy === 'import') {
-      if (!batch) showToast(REVIEW_IMPORTING);
+      if (!batch) showToast(`${REVIEW_IMPORTING}.`);
       return { refused: { skipped: true, reason: 'wait for the import to finish' } };
     }
     if (revision !== runRevision) return { refused: { ok: false, reason: 'superseded' } };
@@ -886,6 +886,25 @@ export async function ensureFilm(studyId) {
   filmLoad = entry;
   promise.then(() => { if (filmLoad === entry) filmLoad = null; });
   return promise;
+}
+
+/**
+ * (Final review FW-9) Hands the Analysis screen the film again when the study open on it took another stored result,
+ * or none, while it was shown: a bundle import's one state change (screens/studies.js confirmImport) releases the film's
+ * cached images with its old result (releaseStudy), and the mounted viewer would go on drawing them. Any restore still
+ * in flight read the old sidecar, so it is superseded (the run count moves, as a Region change moves it), and the film
+ * is loaded again from what is on disk now (ensureFilm), which gives the viewer the new images. Does nothing unless this
+ * screen is mounted on `studyId`.
+ * @param {string} studyId
+ */
+export function refreshOpenFilm(studyId) {
+  const live = getState();
+  if (live.screen !== 'analysis' || live.openId !== studyId || mounted?.studyId !== studyId) return;
+  // releaseStudy dropped the count, so it is moved past the one a load still in flight started with (ensureFilm records
+  // it): that load is superseded, and ensureFilm starts a new one rather than handing back its promise.
+  const inFlight = filmLoad && filmLoad.studyId === studyId ? filmLoad.runs : 0;
+  runsByStudy.set(studyId, Math.max(runsByStudy.get(studyId) ?? 0, inFlight) + 1);
+  ensureFilm(studyId);
 }
 
 async function loadFilm(studyId) {
@@ -1400,7 +1419,7 @@ export function render(state) {
     const open = currentStudy(live);
     // (Plan 2026-12-12 Task 6, P19) Refused during a bundle import, saying why, ahead of regionLock's silent refusal.
     if (open && live.flagsBusy === 'import') {
-      showToast(REVIEW_IMPORTING);
+      showToast(`${REVIEW_IMPORTING}.`);
       return;
     }
     if (!open || live.running || live.batch || locating || live.editing || regionLock(open, live).locked) return;
@@ -1421,7 +1440,7 @@ export function render(state) {
     if (live.running || live.batch || locating || live.editing) return;
     // (Plan 2026-12-12 Task 6, P19) segmentStudy refuses during a bundle import too, with the same toast.
     if (live.flagsBusy === 'import') {
-      showToast(REVIEW_IMPORTING);
+      showToast(`${REVIEW_IMPORTING}.`);
       return;
     }
     segmentStudy(live.openId);

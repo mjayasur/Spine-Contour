@@ -28,7 +28,7 @@ import {
   settlePredictionBackups,
 } from '../api.js';
 import { showToast } from '../components/toast.js';
-import { displayStatus } from '../data/status.js';
+import { displayStatus, REVIEW_IMPORTING, WAIT_FOR_EXPORT } from '../data/status.js';
 import { failureTitle } from '../data/failure.js';
 import { inferenceView } from '../data/inference-view.js';
 import { regionKey, regionLabel, studyRegion } from '../data/cervical.js';
@@ -46,7 +46,7 @@ import {
 import { hasStoredImage } from '../data/predictions.js';
 import { appVersion } from '../data/label-record.js';
 import {
-  planBatch, progressText, WAIT_FOR_BATCH, WAIT_FOR_RUN, planResegment, resegmentPromptText, COUNTING_TEXT,
+  planBatch, progressText, WAIT_FOR_BATCH, WAIT_FOR_RUN, planResegment, resegmentPromptText, COUNTING_TEXT, isQueued,
 } from '../data/batch.js';
 import { recordProblem, handLevels, handShown, hasUnsavedEdits } from '../data/hand-merge.js';
 import {
@@ -64,7 +64,7 @@ import { checkbox } from '../components/checkbox.js';
 import { filterMenu } from '../components/filter-menu.js';
 import { statusBadge, unsupportedViewBadge } from '../components/status-badge.js';
 import { startBatch, stopBatch, startResegment } from '../batch.js';
-import { setFilePayload, releaseStudy, storedImageFacts } from './analysis.js';
+import { setFilePayload, releaseStudy, storedImageFacts, refreshOpenFilm } from './analysis.js';
 import { forgetPrediction, getPrediction, replaceMeasured } from '../components/viewer.js';
 import {
   forgetLevelEditor, syncRecordFlags, recordWritesSettled, editorHoldsEdits, replaceLabelRecord,
@@ -153,7 +153,7 @@ function openStudy(study) {
 // refused; the picker, a drop, the zone's click and Enter/Space all come through handleChoose or handleDrop.
 function refusedWhileImporting() {
   if (!importing) return false;
-  showToast('Wait for the import to finish.');
+  showToast(`${REVIEW_IMPORTING}.`);
   return true;
 }
 
@@ -885,7 +885,9 @@ async function deleteStudy(id) {
   // that removes it, and the user knows this study by its name, not by SP-nnnn.
   const study = getState().studies.find((s) => s.id === id);
   const label = studyName(study ?? { id });
-  if (getState().running === id) {
+  // (Final review FW-8) Its own run, or a turn still to come in a live batch: a Re-segment batch reaches segmented films,
+  // whose turn reads the annotation file this delete would remove (and a delete refused later has already removed it).
+  if (getState().running === id || isQueued(getState().batch, id)) {
     showToast('Wait for the segmentation to finish before deleting this study.');
     // The row is still there, so hand focus back to its trash button, as cancelDelete does;
     // a bare refreshTable() would drop the keyboard user onto <body>.
@@ -915,11 +917,12 @@ async function deleteStudy(id) {
       return;
     }
   }
-  // The check above is stale: the await opens a window in which a batch can reach this study,
-  // pass segmentStudy's own identity check and start its run (batch spec 8.2/11). Tearing the
-  // record down now would leave the finished run's sidecar and prediction snapshot behind under
-  // an id the next film can reuse. So refuse late, exactly as the early check does: the record
-  // stays and the run segments it, and an unsegmented study had no sidecar to lose.
+  // The check above is stale: the awaits open a window in which a batch started meanwhile (the delete holds no lock)
+  // can reach this study, pass segmentStudy's own identity check and start its run (batch spec 8.2/11). Tearing the
+  // record down now would leave the finished run's sidecar and prediction snapshot behind under an id the next film can
+  // reuse. So refuse late, exactly as the early check does: the record stays and the run segments it. (Final review
+  // FW-8) A film already queued when the delete began is refused by the early check, before anything is deleted; only a
+  // batch started during these awaits can still find its files gone here.
   if (getState().running === id) {
     showToast('Wait for the segmentation to finish before deleting this study.');
     refreshTable(`.studies-row[data-study-id="${id}"] .studies-delete`);
@@ -1010,7 +1013,8 @@ function askToResegment(ids) {
 // - unsaved: hasUnsavedEdits with the unsaved reads (plan Task 3): the editor holding the film's levels, and, only when
 //   its qc says landmark edits were committed, the old model (the prediction snapshot, else the stored result; a
 //   rejected read gives null) and the parsed file (null when the study names none or it is missing);
-// - handFilms: the file read whole and some hand level of it in the film's own region (handShown, the film as carrier).
+// - handFilms: the file read whole and some hand level of it in the film's own region (handShown, the film as carrier),
+//   for a film that is not unsaved (final review M8-4: an unsaved film is skipped, so its levels are not "kept").
 // The films are read one after another; once the prompt was withdrawn or replaced (its token no longer matches) the
 // count stops and its result is thrown away. A film deleted or re-added meanwhile is counted nowhere: its turn skips
 // it.
@@ -1047,7 +1051,11 @@ async function countResegment(ids, token) {
     const live = getState();
     const film = live.studies.find((item) => item.id === id && item.addedAt === study.addedAt);
     if (!film) continue;
-    if (hasUnsavedEdits({ held: editorHoldsEdits(live, id), study: film, oldModel, record })) counts.unsaved += 1;
+    // (Final review M8-4) A film skipped with unsaved edits is counted there alone, so the prompt's counts add up.
+    if (hasUnsavedEdits({ held: editorHoldsEdits(live, id), study: film, oldModel, record })) {
+      counts.unsaved += 1;
+      continue;
+    }
     const shown = record ? handShown({ hand: handLevels(record), region: studyRegion(film), carrier: film }) : [];
     if (shown.length > 0) counts.handFilms += 1;
   }
@@ -1348,7 +1356,6 @@ function setImportOption(patch, key) {
 }
 
 // The confirm's fixed sentences and reasons. Never an error's own message: a file error can carry a path.
-const WAIT_FOR_IMPORT = 'Wait for the import to finish.';
 const BACKUP_FAILED = 'its saved segmentation could not be read';
 const NOT_PLACED = 'its files could not be placed';
 const RESTORE_FAILED = 'its own stored result could not be put back';
@@ -1410,7 +1417,7 @@ export async function confirmImport() {
   const holdClose = (event) => {
     event.preventDefault();
     event.returnValue = false;
-    showToast(WAIT_FOR_IMPORT);
+    showToast(`${REVIEW_IMPORTING}.`);
   };
   // A new importProgress at every step; the bar is redrawn at most every PROGRESS_PAINT_MS and at each pass's last step,
   // because each redraw rebuilds the whole Find list (2300 rows in the owner's library) and a pass of films that need
@@ -1513,6 +1520,10 @@ export async function confirmImport() {
       }
       setState({ studies: applyImport(library, plan, placedIds, applied) });
       stateApplied = true;
+      // (Final review FW-9) A film open on the Analysis screen that took another stored result, or none, is shown again
+      // from what is on disk now: its cached images went with its old result above.
+      const openItem = toWrite.find((item) => item.id === getState().openId);
+      if (openItem && applied.has(openItem.id) && openItem.base !== 'local') refreshOpenFilm(openItem.id);
 
       // Step 7: the backups settle once. A restore whose backup is gone deletes the sidecar, so never twice.
       const request = settleRequest(merges, placedIds, applied, backups);
@@ -2148,7 +2159,9 @@ export function render(state) {
         el('button', {
           type: 'button', class: 'btn btn-small', 'data-find-key': 'resegment',
           disabled: !replan.enabled || importing || Boolean(live.flagsBusy),
-          title: replan.title ?? '',
+          // (Final review FW-10) Disabled by an import or export, it says which.
+          title: importing || live.flagsBusy === 'import' ? REVIEW_IMPORTING
+            : live.flagsBusy === 'export' ? WAIT_FOR_EXPORT : replan.title ?? '',
           onClick: () => askToResegment(replan.ids),
         }, replan.label),
         plan.note ? el('span', { class: 'param-export-note', 'data-find-key': 'segment-note' }, plan.note) : null);

@@ -51,11 +51,15 @@ const SAMPLE_BASE64 = /atob\('([^']+)'\)/.exec(fs.readFileSync(path.join(HERE, '
 
 const COUNTING = 'Counting hand-edited films…';
 const PROMPT_TWO = 'Re-segment 2 films with the current models? Your hand-edited levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn\'t edit.';
-const PROMPT_A_UNSAVED = 'Re-segment 1 film with the current models? Your hand-edited levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn\'t edit. 1 film with unsaved edits will be skipped.';
+// (Final review M8-4) A's hand-edited levels are not "kept": it is skipped with its unsaved edits, and counted there alone.
+const PROMPT_A_UNSAVED = 'Re-segment 1 film with the current models? Films stay reviewed unless the model moves a level you didn\'t edit. 1 film with unsaved edits will be skipped.';
 const DONE_TWO = 'Re-segmented 2 of 2 films. · 2 kept their review mark';
 const SAVED_ONE = 'Saved 1 edit to the label record.';
 const DAMAGED = 'Could not re-run: its annotation file is damaged.';
 const STASHED_TITLE = 'Save or discard this film\'s edits before re-running';
+const WAIT_DELETE = 'Wait for the segmentation to finish before deleting this study.';
+const WAIT_EXPORT_TITLE = 'Wait for the export to finish';
+const WAIT_IMPORT_TITLE = 'Wait for the import to finish';
 const NOT_BUNDLE_TOAST = 'This folder is not a Spine Contour bundle.';
 const MOVED_LINE = 'Re-run moved L3 since the review — check it';
 const REVIEW_BUTTON = '.analysis-review';
@@ -261,6 +265,18 @@ async function run() {
   await cdp.settle(150);
   const afterCancel = { prompt: await present(RESEGMENT_PROMPT), button: await resegmentButton(), focus: await ev(`document.activeElement?.getAttribute('data-find-key') ?? null`) };
   check('4. Cancel takes the prompt away and gives the button back, with the focus', afterCancel.prompt === false && afterCancel.button?.label === 'Re-segment 2 selected' && afterCancel.focus === 'resegment', afterCancel);
+  // (Final review FW-10) Disabled by an export or an import holding the flags lock, the button's title says which.
+  const lockedBy = async (busy) => {
+    await ev(`import('./renderer/study-flags.js').then((m) => { m.setFlagsBusy(${js(busy)}); return true; })`);
+    await cdp.settle(150);
+    return resegmentButton();
+  };
+  const byExport = await lockedBy('export');
+  const byImport = await lockedBy('import');
+  const unlocked = await lockedBy(null);
+  check(`4. (FW-10) while an export holds the flags lock the button is disabled, titled "${WAIT_EXPORT_TITLE}"; while an import does, "${WAIT_IMPORT_TITLE}"; then enabled with no title`,
+    byExport?.disabled === true && byExport.title === WAIT_EXPORT_TITLE && byImport?.disabled === true && byImport.title === WAIT_IMPORT_TITLE
+      && unlocked?.disabled === false && unlocked.title === '', { byExport, byImport, unlocked });
   await ev(`document.querySelector(${js(RESEGMENT)}).click()`);
   const promptedAgain = await present(RESEGMENT_PROMPT);
   await setStore(`{ paramSelected: ${js([A])} }`);
@@ -293,6 +309,32 @@ async function run() {
   check('5. Re-segment starts a re-segment batch over both films', during.mode === 'resegment' && js([...(during.ids ?? [])].sort()) === js(OURS), during);
   check('5. while it runs, Import bundle… is disabled and importBundleFrom is refused: no prompt, no toast, no lock taken',
     during.importDisabled === true && during.prompt === false && during.toast === '' && during.busy === null, during);
+  // (Final review FW-8) The row's own Delete of the film still waiting in the batch is refused before anything is deleted:
+  // the wait toast, and its stored result and annotation file stay on disk.
+  await clearToasts();
+  const queuedDelete = await ev(`(async () => {
+    const store = await import('./renderer/store.js');
+    const s = store.getState();
+    const queued = s.batch ? s.batch.ids.find((id) => id !== s.running && s.batch.ids.indexOf(id) >= s.batch.done) ?? null : null;
+    if (!queued) return { queued: null };
+    const row = '.studies-row[data-study-id="' + queued + '"]';
+    document.querySelector(row + ' .studies-delete')?.click();
+    const confirmButton = document.querySelector(row + ' .studies-delete-confirm');
+    confirmButton?.click();
+    const after = store.getState();
+    return { queued, prompted: Boolean(confirmButton), batch: Boolean(after.batch), running: after.running,
+      labelFile: after.studies.find((x) => x.id === queued)?.labelFile ?? null };
+  })()`);
+  const deleteRefused = await toastSeen(WAIT_DELETE, 3000);
+  await cdp.settle(300);
+  const queuedFiles = queuedDelete.queued ? {
+    study: Boolean(await studyOf(queuedDelete.queued)),
+    sidecar: fs.existsSync(path.join(PREDICTIONS, `${queuedDelete.queued}.json`)),
+    record: Boolean(queuedDelete.labelFile) && fs.existsSync(path.join(LABELS, queuedDelete.labelFile)),
+  } : null;
+  check(`5. (FW-8) Delete on the film still queued in the batch is refused with "${WAIT_DELETE}": the study, its stored result and its annotation file stay`,
+    queuedDelete.prompted === true && queuedDelete.batch === true && queuedDelete.running !== queuedDelete.queued && deleteRefused
+      && queuedFiles?.study === true && queuedFiles.sidecar === true && queuedFiles.record === true, { queuedDelete, queuedFiles, toasts: await toasts() });
   const resegmented = await batchDone();
   const doneToast = await toastSeen(DONE_TWO, 5000);
   const reA = await studyOf(A);

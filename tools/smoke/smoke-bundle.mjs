@@ -113,6 +113,8 @@ const B_UNSEG_FLAGS = ['unseg tag', 'b extra'];
 const MERGED_SEG_FLAGS = ['Hardware', 'olif outcomes', 'b only'];
 const MERGED_UNSEG_FLAGS = ['unseg tag', 'b extra'];
 const WAIT_IMPORT = 'Wait for the import to finish.';
+// (Final review FW-11) The same text as a title or a note: no closing period.
+const WAIT_IMPORT_TITLE = 'Wait for the import to finish';
 const WAIT_EXPORT = 'Wait for the export to finish.';
 
 // The level editor suite's prototype geometry (corners [SA, SP, IA, IP]), measured by the real /measure.
@@ -1354,8 +1356,31 @@ async function failedLocalCase() {
 
   const offered = await importFrom(bundle);
   check(`d5. importBundleFrom: the prompt reads "${promptText(bundle, { merge: 1 })}"`, offered.prompt === promptText(bundle, { merge: 1 }), offered);
-  const toastsW = await confirm();
+  // (Final review FW-9) The film is opened on the Analysis screen in the same tick the import starts, so it is mounted,
+  // showing its decoded original, when the import's one state change gives it the bundle's stored result: the open
+  // viewer is handed that result (its prediction snapshot recorded, the film's run card hidden) without a reopen.
+  await clearToasts();
+  const openDuring = await ev(`(async () => {
+    const studies = await import('./renderer/screens/studies.js');
+    const store = await import('./renderer/store.js');
+    const pending = studies.confirmImport();
+    store.setState({ screen: 'analysis', openId: ${js(W)} });
+    await pending;
+    return store.getState().screen === 'analysis' && store.getState().openId === ${js(W)};
+  })()`);
+  await until('window.__bundle.toasts.length > 0', 30000);
+  const toastsW = await toasts();
   check('d5. Import toasts "Imported 0 studies, merged 1, skipped 0"', js(toastsW) === js(['Imported 0 studies, merged 1, skipped 0']), toastsW);
+  const handed = await until(`(async () => {
+    const viewer = await import('./renderer/components/viewer.js');
+    const store = await import('./renderer/store.js');
+    const s = store.getState();
+    return s.screen === 'analysis' && s.openId === ${js(W)} && Boolean(viewer.getPrediction(${js(W)})?.geometry)
+      && document.querySelector('.viewer-canvas-dynamic')?.width === 600
+      && document.querySelector('.run-card')?.classList.contains('is-hidden') === true;
+  })()`, 15000);
+  check('d5. (FW-9) opened on the Analysis screen while the import ran, the film is handed the bundle\'s stored result in place (its snapshot recorded, no reopen)',
+    openDuring === true && handed, { openDuring, handed });
   await findTab();
   const after = await studyOf(W);
   const badgeAfter = await text(`${row(W)} .badge`);
@@ -1369,9 +1394,10 @@ async function failedLocalCase() {
 }
 
 // d6. SP-9406: placed by hand and marked reviewed (its record: every level manual), exported with no stored result; here it
-// becomes a film whose run failed over an older model result, opened (its prediction snapshot recorded). Neither side
-// has a model result, so the merge has no base: afterwards the film is placed by hand again and RESET TO PREDICTION has
-// nothing to return to.
+// becomes a film whose run failed over an older model result, opened (its prediction snapshot recorded), and whose stored
+// result is then gone from disk. Neither side has a model result it can read, so the merge has no base: afterwards the
+// film is placed by hand again and RESET TO PREDICTION has nothing to return to. (Final review FW-7: a failed film that
+// still holds its earlier result merges over it instead, keeping its levels and its failure; test/bundle.test.js pins it.)
 async function noBaseCase() {
   const film = await writeFilm(filmPathD(V), '#878787', 'V');
   await injectSegmented({ id: V, film, predictionId: null });
@@ -1399,7 +1425,10 @@ async function noBaseCase() {
   });
   const opened = await openSnapshot(V);
   const snapshot = await ev(`import('./renderer/components/viewer.js').then((m) => Boolean(m.getPrediction(${js(V)})?.geometry))`);
-  check('d6. here SP-9406 is a failed run over an older result, opened on that result (its prediction snapshot recorded)', opened && snapshot, { opened, snapshot });
+  await ev(`import('./renderer/api.js').then(async (api) => { await api.deletePrediction(${js(V)}); return true; })`);
+  const sidecarV = path.join(PREDICTIONS, `${V}.json`);
+  check('d6. here SP-9406 is a failed run over an older result, opened on that result (its prediction snapshot recorded), its stored result then gone',
+    opened && snapshot && !fs.existsSync(sidecarV), { opened, snapshot, sidecar: fs.existsSync(sidecarV) });
 
   const offered = await importFrom(bundle);
   check(`d6. importBundleFrom: the prompt reads "${promptText(bundle, { merge: 1 })}"`, offered.prompt === promptText(bundle, { merge: 1 }), offered);
@@ -1448,8 +1477,8 @@ async function phaseE() {
   await ev(`import('./renderer/study-flags.js').then((m) => { m.setFlagsBusy('import'); return true; })`);
   await cdp.settle(150);
   const locked = await controls();
-  check(`e. with the import lock held, the toolbar's Re-run is disabled, titled "${WAIT_IMPORT}"`, locked.rerun?.disabled === true && locked.rerun.title === WAIT_IMPORT, locked);
-  check(`e. and Mark reviewed is disabled, its note reading "${WAIT_IMPORT}"`, locked.review?.disabled === true && locked.note?.text === WAIT_IMPORT && locked.note.hidden === false, locked);
+  check(`e. with the import lock held, the toolbar's Re-run is disabled, titled "${WAIT_IMPORT_TITLE}"`, locked.rerun?.disabled === true && locked.rerun.title === WAIT_IMPORT_TITLE, locked);
+  check(`e. and Mark reviewed is disabled, its note reading "${WAIT_IMPORT_TITLE}"`, locked.review?.disabled === true && locked.note?.text === WAIT_IMPORT_TITLE && locked.note.hidden === false, locked);
   await clearToasts();
   await ev(`document.querySelector(${js(EDIT_TOOL)})?.click()`);
   const refused = await toastSeen(WAIT_IMPORT, 3000);

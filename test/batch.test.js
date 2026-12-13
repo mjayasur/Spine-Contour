@@ -361,7 +361,7 @@ test('a failure names the study by its display name', async () => {
 // rerunToastText (plan 2026-12-12 Task 6; design HW22, ruling P12): what an interactive re-run says
 // ---------------------------------------------------------------------------
 
-test('rerunToastText', () => {
+test('rerunToastText: the kept hand levels, the mark kept or lost with what moved, and why the annotation file was not updated', () => {
   assert.equal(rerunToastText({ kept: 2, review: 'kept' }), 'Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.');
   assert.equal(rerunToastText({ kept: 1, review: 'lost', moved: ['L3'] }), 'Re-ran segmentation. Your 1 hand-edited level was kept; L3 moved, so the film is back in To Review.');
   assert.equal(rerunToastText({ kept: 0, review: 'lost', moved: ['L3', 'L4'] }), 'Re-ran segmentation. L3, L4 moved, so the film is back in To Review.');
@@ -377,7 +377,10 @@ test('rerunToastText', () => {
   assert.equal(rerunToastText({ ok: true }), null);
   assert.equal(rerunToastText({ kept: 3, review: 'lost', moved: ['L1', 'FH2'], recordWarning: 'its annotation file could not be written' }),
     'Re-ran segmentation. Your 3 hand-edited levels were kept; L1, Head 2 moved, so the film is back in To Review. '
-    + 'The annotation file was not updated: its annotation file could not be written.');
+    + 'The annotation file could not be written.');
+  // (Final review M6-5) A reason about the file itself is said once, not after "The annotation file was not updated".
+  assert.equal(rerunToastText({ kept: 1, recordWarning: 'its annotation file could not be written' }),
+    'Re-ran segmentation. Your 1 hand-edited level was kept. The annotation file could not be written.');
 });
 
 // ---------------------------------------------------------------------------
@@ -545,7 +548,7 @@ test('Stop ends a re-segment batch after the film in flight', async () => {
   assert.deepEqual(h.toasts, ['Re-segmented 1 of 3 films, then stopped.']);
 });
 
-test('resegmentPromptText', () => {
+test('resegmentPromptText: the count, the kept hand-edited films, the review rule, then the unsaved and damaged films skipped', () => {
   assert.equal(resegmentPromptText({ total: 40, handFilms: 15, unsaved: 2, damaged: 0 }),
     'Re-segment 40 films with the current models? Your hand-edited levels on 15 films are kept. Films stay reviewed unless the model moves a level you didn\'t edit. 2 films with unsaved edits will be skipped.');
   assert.equal(resegmentPromptText({ total: 1, handFilms: 0, unsaved: 0, damaged: 1 }),

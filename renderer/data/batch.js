@@ -232,7 +232,8 @@ export function resegmentPromptText({ total, handFilms, unsaved, damaged }) {
  * (Hand work through re-runs and imports, plan 2026-12-12 Task 6; design HW22, ruling P12) What an interactive re-run
  * says, from its outcome: `kept` the hand levels the film shows, `review` 'kept' or 'lost' when it was reviewed,
  * `moved` the codes that cost it the mark (named as the level panel names its rows: FH1 reads Head 1), and
- * `recordWarning` the bare reason its annotation file was not updated. Null when there is nothing to say (no hand
+ * `recordWarning` the bare reason its annotation file was not updated (`its annotation file could not be written` reads
+ * `The annotation file could not be written.`). Null when there is nothing to say (no hand
  * level kept, not reviewed, the file updated or none): a first segmentation stays silent, as today. Never starts with
  * `Could not` (tools/smoke/run-and-wait.js reads that prefix as a failed run).
  * @returns {string|null}
@@ -252,7 +253,11 @@ export function rerunToastText({ kept = 0, review, moved = [], recordWarning } =
   } else if (review === 'lost') {
     text += ` ${names} moved, so the film is back in To Review.`;
   }
-  if (recordWarning) text += ` The annotation file was not updated: ${recordWarning}.`;
+  if (recordWarning) {
+    // (Final review M6-5) A reason about the file itself ('its annotation file could not be written') is said once.
+    const own = /^its annotation file (.+)$/.exec(recordWarning);
+    text += own ? ` The annotation file ${own[1]}.` : ` The annotation file was not updated: ${recordWarning}.`;
+  }
   return text;
 }
 

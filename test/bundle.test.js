@@ -1813,7 +1813,7 @@ test('importPromptText reads as ruling P8 writes it', () => {
     'a clause only when its count is above 0; the counts take no plural');
 });
 
-test('importPromptText', () => {
+test('importPromptText: merges with their conflicts, then flags only, adds and skips, and the keep-the-folder sentence', () => {
   assert.equal(importPromptText({ add: [], merge: Array(384), flag: Array(94), skip: [], conflicts: 0 }, 'G:/x/478 annotated'),
     'Import from 478 annotated: 384 to merge · 94 flags only.');
   assert.equal(importPromptText({ add: Array(2), merge: Array(1), flag: [], skip: Array(3), conflicts: 2 }, 'b'),
@@ -1886,7 +1886,7 @@ test('importMessage reads absent lists as empty and still names a reason it does
   );
 });
 
-test('importMessage', () => {
+test('importMessage: the merged, flagged and back-in-To-Review counts, then the not-merged and without-levels films', () => {
   assert.equal(importMessage({ added: 0, merged: 384, flagged: 94, unreviewed: 45, skipped: [] }),
     'Imported 0 studies, merged 384, flagged 94, skipped 0 · 45 back in To Review');
   assert.equal(importMessage({ added: 0, merged: 1, skipped: [],
@@ -1895,7 +1895,7 @@ test('importMessage', () => {
   'Imported 0 studies, merged 1, skipped 0 · 1 not merged: a.dcm (changed during the import) · 1 without the bundle\'s levels: b.dcm (outside the image)');
 });
 
-test('importMessage names the conflicts the choice settled, and lists at most five films a clause', () => {
+test('importMessage names the conflicts the choice settled, five films not merged and every film without the bundle\'s levels', () => {
   const head = 'Imported 0 studies, merged 3, skipped 0';
   assert.equal(importMessage({ added: 0, merged: 3, conflicts: 2, skipped: [] }), `${head} \u00b7 2 conflicts settled: kept the newer level`, 'newer by default');
   assert.equal(importMessage({ added: 0, merged: 3, conflicts: 1, choice: 'library' }), `${head} \u00b7 1 conflict settled: kept this library's`);
@@ -1905,16 +1905,18 @@ test('importMessage names the conflicts the choice settled, and lists at most fi
   const six = ['a', 'b', 'c', 'd', 'e', 'f'].map(name => ({ fileName: `${name}.png`, reason: 'it could not be merged' }));
   assert.equal(importMessage({ added: 0, merged: 3, notMerged: six }),
     `${head} \u00b7 6 not merged: ${six.slice(0, 5).map(film => `${film.fileName} (it could not be merged)`).join(', ')}, \u2026`);
+  // (The ruling that reverses the five-name cap for this clause) Every film whose bundle levels were refused is named, as
+  // the skips are: the person has to redo or check each of them.
   const refused = six.map(film => ({ fileName: film.fileName, reason: 'its annotation file is damaged' }));
   assert.equal(importMessage({ added: 0, merged: 3, bundleLevelsRefused: refused }),
-    `${head} \u00b7 6 without the bundle's levels: ${refused.slice(0, 5).map(film => `${film.fileName} (its annotation file is damaged)`).join(', ')}, \u2026`);
+    `${head} \u00b7 6 without the bundle's levels: ${refused.map(film => `${film.fileName} (its annotation file is damaged)`).join(', ')}`);
 
   assert.equal(importMessage({
     added: 1, merged: 2, flagged: 1, unreviewed: 1, conflicts: 1, notMerged: [six[0]], bundleLevelsRefused: [refused[1]],
     recordsFailed: 1, skipped: [{ fileName: 'm.png', reason: 'malformed' }], withoutFilm: ['x.png'], stoppedAt: { fileName: 'z.png', message: 'Disk full.' },
   }), 'Imported 1 study, merged 2, flagged 1, skipped 1 (malformed: m.png) \u00b7 1 back in To Review \u00b7 1 conflict settled: kept the newer level'
     + ' \u00b7 1 not merged: a.png (it could not be merged) \u00b7 1 without the bundle\'s levels: b.png (its annotation file is damaged)'
-    + ' \u00b7 1 without film (x.png) \u00b7 the label record could not be updated for 1 film'
+    + ' \u00b7 1 without film (x.png) \u00b7 the annotation file could not be updated for 1 film'
     + ' \u00b7 stopped at z.png: Disk full. Import the bundle again to continue.', 'every clause in its place');
 });
 
@@ -1936,10 +1938,14 @@ test('nothingToImportMessage names the skip reasons without parentheses', () => 
   assert.equal(nothingToImportMessage({ add: [], update: [], skip: [], actions: [] }), 'Nothing to import', 'an empty bundle has no reasons to give');
 });
 
-test('nothingToImportMessage names a film whose bundle levels were refused', () => {
+test('nothingToImportMessage names every film whose bundle levels were refused', () => {
   assert.equal(nothingToImportMessage({ add: [], merge: [], flag: [], skip: [{ fileName: 'a.dcm', reason: 'already in the library' }],
     bundleLevelsRefused: [{ fileName: 'a.dcm', reason: 'outside the image' }] }),
   'Nothing to import: already in the library: a.dcm · 1 without the bundle\'s levels: a.dcm (outside the image)');
+  const seven = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(name => ({ fileName: `${name}.dcm`, reason: 'outside the image' }));
+  assert.equal(nothingToImportMessage({ add: [], merge: [], flag: [], skip: seven.map(film => ({ fileName: film.fileName, reason: ALREADY })), bundleLevelsRefused: seven }),
+    `Nothing to import: already in the library: ${seven.map(film => film.fileName).join(', ')} · 7 without the bundle's levels: `
+    + seven.map(film => `${film.fileName} (outside the image)`).join(', '), 'uncapped, as the skips are');
 });
 
 // ---------- flags (study-flags spec 4.7, FL8, FL22) ----------
@@ -2076,15 +2082,16 @@ test('importPromptText and importMessage name the flagged films only when there 
   assert.equal(importMessage({ added: 1, merged: 0, skipped: [] }), 'Imported 1 study, merged 0, skipped 0');
 });
 
-test('importMessage says when a label record could not take its flags, before the stopped-at clause', () => {
+test('importMessage says when an annotation file could not take its flags, before the stopped-at clause', () => {
   const base = { added: 0, merged: 1, flagged: 2, skipped: [] };
   const head = 'Imported 0 studies, merged 1, flagged 2, skipped 0';
-  assert.equal(importMessage({ ...base, recordsFailed: 1 }), `${head} \u00b7 the label record could not be updated for 1 film`);
-  assert.equal(importMessage({ ...base, recordsFailed: 3 }), `${head} \u00b7 the label record could not be updated for 3 films`);
+  // (Final review FW-12) The file is named as the rest of the toast names it.
+  assert.equal(importMessage({ ...base, recordsFailed: 1 }), `${head} \u00b7 the annotation file could not be updated for 1 film`);
+  assert.equal(importMessage({ ...base, recordsFailed: 3 }), `${head} \u00b7 the annotation file could not be updated for 3 films`);
   assert.equal(importMessage({ ...base, recordsFailed: 0 }), head);
   assert.equal(importMessage(base), head);
   assert.equal(
     importMessage({ ...base, recordsFailed: 2, stoppedAt: { fileName: 'x.png', message: 'Disk full.' } }),
-    `${head} \u00b7 the label record could not be updated for 2 films \u00b7 stopped at x.png: Disk full. Import the bundle again to continue.`,
+    `${head} \u00b7 the annotation file could not be updated for 2 films \u00b7 stopped at x.png: Disk full. Import the bundle again to continue.`,
   );
 });

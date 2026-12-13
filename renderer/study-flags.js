@@ -13,6 +13,7 @@ import { persistenceDisabledReason } from './api.js';
 import { showToast } from './components/toast.js';
 import { cleanFlags, sameFlagList } from './data/flags.js';
 import { syncRecordFlags } from './level-editor.js';
+import { REVIEW_IMPORTING, WAIT_FOR_EXPORT } from './data/status.js';
 
 /**
  * A bundle import or export starting (`'import'`, `'export'`) or ending (`null`). Written to the store's `flagsBusy`
@@ -26,8 +27,8 @@ export function setFlagsBusy(kind) {
 /** Why flags cannot change now, as the sentence to show; `''` when they can. */
 export function flagsRefusal(state = getState()) {
   if (state.deletingStudies) return 'Wait for the delete to finish.';
-  if (state.flagsBusy === 'import') return 'Wait for the import to finish.';
-  if (state.flagsBusy === 'export') return 'Wait for the export to finish.';
+  if (state.flagsBusy === 'import') return `${REVIEW_IMPORTING}.`;
+  if (state.flagsBusy === 'export') return `${WAIT_FOR_EXPORT}.`;
   const reason = persistenceDisabledReason();
   if (reason) return `Studies are not being saved: ${reason}`;
   return '';

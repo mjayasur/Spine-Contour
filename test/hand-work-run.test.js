@@ -613,7 +613,7 @@ test('Edit, Save edits and the region selects wait out an import (P19)', async (
   const { bridge, calls } = makeBridge({ answer: model });
   await harness(t, bridge, [segmented(id, model)], async () => {
     setState({ openId: id, screen: 'analysis', flagsBusy: 'import' });
-    assert.deepEqual(regionLock(record(id), getState()), { locked: true, title: 'Wait for the import to finish.' });
+    assert.deepEqual(regionLock(record(id), getState()), { locked: true, title: 'Wait for the import to finish' }, 'a title: no period (FW-11)');
     await enterLevelEditor(id);
     assert.equal(getState().levelEditor, null, 'edit mode did not open');
     assert.equal(getState().toast, 'Wait for the import to finish.');

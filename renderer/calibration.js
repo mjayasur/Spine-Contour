@@ -38,7 +38,7 @@ export function calibrationForStudy(study) {
 // screen's Apply reference and Clear scale and the folder calibration's Process folder.
 export function rememberCalibration(filePath, response) {
   if (getState().flagsBusy === 'import') {
-    showToast(REVIEW_IMPORTING);
+    showToast(`${REVIEW_IMPORTING}.`);
     return;
   }
   const calibration = normalizeCalibration(response);

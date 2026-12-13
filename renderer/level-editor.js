@@ -235,7 +235,7 @@ export async function enterLevelEditor(studyId) {
   if (!study || state.openId !== studyId || state.levelEditor || state.running === studyId || entering === studyId) return;
   // (Plan 2026-12-12 Task 6, P19) A bundle import may rewrite this film's levels and annotation file: edit mode waits.
   if (state.flagsBusy === 'import') {
-    showToast(REVIEW_IMPORTING);
+    showToast(`${REVIEW_IMPORTING}.`);
     return;
   }
   let editor = stash.get(studyId) ?? null;
@@ -441,7 +441,7 @@ export async function saveLevelEdits() {
   }
   // (Plan 2026-12-12 Task 6, P19) Nor is a file written while a bundle import runs: it may be writing this one.
   if (state.flagsBusy === 'import') {
-    showToast(REVIEW_IMPORTING);
+    showToast(`${REVIEW_IMPORTING}.`);
     return;
   }
   if (!canSave(editor)) return;
