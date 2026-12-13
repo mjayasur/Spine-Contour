@@ -23,6 +23,7 @@ import {
 import { openEditor, setLevelGeometry, toggleVisible, levelState } from '../renderer/data/levels.js';
 import { toLabelRecord } from '../renderer/data/label-record.js';
 import { reviewMovedText } from '../renderer/data/status.js';
+import { disablePersistence } from '../renderer/api.js';
 
 const ADDED_AT = '2026-12-12T08:00:00.000Z';
 const REVIEWED_AT = '2026-12-10T09:00:00.000Z';
@@ -674,5 +675,48 @@ test('storedImageFacts does not refuse a sidecar that is not the study\'s own', 
   await harness(t, bridge, [segmented(id, lumbar(), { predictionId: 'p1' })], async () => {
     const facts = await storedImageFacts(id);
     assert.deepEqual(facts.geometry, SIDECAR.geometry);
+  });
+});
+
+// ---------- the closing toast keeps the sidecar notice (fix round 1) ----------
+
+test('a re-run whose sidecar write fails says so after the re-run text', async (t) => {
+  const id = 'SP-9177';
+  const model = lumbar();
+  const { bridge } = makeBridge({ answer: model, overrides: { savePrediction: async () => { throw new Error('disk full'); } } });
+  await harness(t, bridge, [segmented(id, model, { reviewedAt: REVIEWED_AT })], async () => {
+    setFilePayload(id, BYTES);
+    assert.deepEqual(await segmentStudy(id),
+      { ok: true, review: 'kept', warning: 'the segmentation images could not be stored: disk full' });
+    assert.equal(getState().toast,
+      'Re-ran segmentation. The film stays reviewed. Saved the measurements, but the segmentation images could not be stored: disk full');
+    assert.equal(record(id).reviewedAt, REVIEWED_AT);
+  });
+});
+
+test('a first segmentation whose sidecar write fails shows today\'s toast alone', async (t) => {
+  const id = 'SP-9178';
+  const model = lumbar();
+  const { bridge } = makeBridge({ answer: model, overrides: { savePrediction: async () => { throw new Error('disk full'); } } });
+  await harness(t, bridge, [film(id)], async () => {
+    setFilePayload(id, BYTES);
+    assert.deepEqual(await segmentStudy(id), { ok: true, warning: 'the segmentation images could not be stored: disk full' });
+    assert.equal(getState().toast, 'Saved the measurements, but the segmentation images could not be stored: disk full');
+  });
+});
+
+// LAST in this file: disablePersistence is module state with no way back (test/api-persistence.test.js), so every test
+// after it would run with persistence off. node --test runs each file in its own process, so no other file sees it.
+test('with persistence off the closing toast ends with the not-saved sentence', async (t) => {
+  const id = 'SP-9179';
+  const model = lumbar();
+  const { bridge, calls } = makeBridge({ answer: model });
+  await harness(t, bridge, [segmented(id, model, { reviewedAt: REVIEWED_AT })], async () => {
+    disablePersistence('the store was written by a newer version');
+    setFilePayload(id, BYTES);
+    assert.deepEqual(await segmentStudy(id), { ok: true, review: 'kept' });
+    assert.equal(calls.savePrediction.length, 0);
+    assert.equal(getState().toast,
+      'Re-ran segmentation. The film stays reviewed. Studies are not being saved this session, so the segmentation images were not stored.');
   });
 });

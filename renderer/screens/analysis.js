@@ -610,14 +610,19 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     // warning, one clause in the closing toast.
     // (Plan 2026-12-12 Task 6) The sidecar is the raw response: the model's own result stays stored behind the hand
     // levels, so the level editor's Revert gives the new model's position (HW6).
+    // (Plan 2026-12-12 Task 6, fix round 1) `notice` keeps the sentence toasted here, so an interactive run's closing
+    // re-run toast carries it after its own text rather than hiding it.
+    let notice = null;
     if (persistenceDisabledReason()) {
-      if (!batch) showToast('Studies are not being saved this session, so the segmentation images were not stored.');
+      notice = 'Studies are not being saved this session, so the segmentation images were not stored.';
+      if (!batch) showToast(notice);
     } else {
       try {
         await savePrediction(studyId, response);
       } catch (error) {
         warning = `the segmentation images could not be stored: ${error.message}`;
-        if (!batch) showToast(`Saved the measurements, but ${warning}`);
+        notice = `Saved the measurements, but ${warning}`;
+        if (!batch) showToast(notice);
       }
     }
     if (revision !== runRevision) { disposeStudyImages(images); return { ok: false, reason: 'superseded' }; }
@@ -742,10 +747,12 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     if (recordWarning) outcome.recordWarning = recordWarning;
     if (warning) outcome.warning = warning;
     // (HW22, P12) The interactive run says what happened when hand levels were kept, the film was reviewed or its file
-    // was not updated; a first segmentation stays silent, as before.
+    // was not updated; a first segmentation stays silent, as before. (Fix round 1) One closing toast: a sidecar notice
+    // toasted above follows the re-run text, so the person still learns the images were not stored; with no re-run text
+    // the notice's own toast stands as it was. Neither part starts with `Could not` (tools/smoke/run-and-wait.js).
     if (!batch) {
       const text = rerunToastText(outcome);
-      if (text) showToast(text);
+      if (text) showToast(notice ? `${text} ${notice}` : text);
     }
     return outcome;
   } catch (error) {
