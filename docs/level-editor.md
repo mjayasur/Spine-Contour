@@ -21,7 +21,10 @@ The toolbar's pencil (**Edit segmentation**) enters edit mode. The right panel's
 the Measurements panel give way to the **Vertebral levels** panel; the header shows `EDITING SEGMENTATION`; the edit bar
 across the top of the stage reads `EDITING SEGMENTATION` with a help line, then RESET TO PREDICTION and DONE. Entering
 edit mode turns the Pan toggle off (the middle button and the left+right chord still pan). While editing, the toolbar's
-Re-run segmentation is disabled, titled `Finish editing before re-running segmentation` (R17), and the stage's
+Re-run segmentation is disabled, titled `Finish editing before re-running segmentation` (R17). Since 2026-12-12 it is
+disabled too for a film whose editor was left with unsaved changes by opening another study, titled `Save or discard
+this film's edits before re-running` (HW12, P11), and while a bundle import runs, titled `Wait for the import to
+finish.` (P19). The stage's
 UNSEGMENTED strip or card, with its Run segmentation, is hidden (since 2026-10-21 the strip serves every unsegmented
 film; the region bar's own Run segmentation is gone): a run would replace the levels under the editor. The region bar's Region and Orientation selects
 are disabled too, titled `Finish editing before changing the region` and `Finish editing before changing the
@@ -30,7 +33,11 @@ orientation` (R21): either change clears the study, its levels included.
 DONE, the pencil, Escape and Back leave edit mode. With nothing unsaved they leave at once. With unsaved changes the
 panel's footer asks `Discard 2 unsaved changes? Saved edits are kept.` with **Save edits**, **Discard** and **Keep
 editing** (D7). Going elsewhere through the sidebar keeps the unsaved level state in memory for the session: opening
-the study again and pressing Edit brings it back. Deleting the study, re-running it or changing its Region drops it.
+the study again and pressing Edit brings it back. Deleting the study or changing its Region drops it. A run never
+does (2026-12-12, HW12): every run, from the toolbar, the run card, a Segment batch or a Re-segment batch, skips a film
+with unsaved edits by name (`Save or discard this film's edits before re-running.`, or `skipped with unsaved edits` in a
+batch's closing toast), and an import skips it as `being edited`. Edits committed to the film after its last Save edits
+count as unsaved too, even after a restart.
 
 ## The panel
 
@@ -404,10 +411,10 @@ from disk). The field is optional in the schema, the way `edits` is (R39), under
 saved before it validates and reads as no comment; the app writes it on every save. The study keeps a display copy,
 `labelComment` (optional-null, no `STORE_VERSION` bump), set in the same save as `labelFile`, so the Analysis panel
 and the Find search read it without opening the file; a re-run, a Region change and Unmark reviewed leave it, since
-the record stays, and a delete removes both. A re-run keeps the record, so Edit merges the record's C7 centroid onto
-the new model's C7 corners; the point is in image coordinates and stays valid, and nothing commits until an edit.
-Opening the editor takes the comment from the record, else from `labelComment`. Mark reviewed's zero-change record
-carries the study's current comment, usually none.
+the record stays, and a delete removes both. Since 2026-12-12 a re-run rewrites the record to describe the merged film,
+its comment kept (see "Re-runs keep hand work" below), so the record and the study agree after it and Edit opens with
+nothing unsaved. Opening the editor takes the comment from the record, else from `labelComment`. Mark reviewed's
+zero-change record carries the study's current comment, usually none.
 
 **The flags** (study flags, 2026-11-16; spec `docs/superpowers/specs/2026-11-16-study-flags-design.md`, section 4.8). The
 record carries `flags`, directly after `comment`: the film's flags in the order they were added (1 to 40 characters each,
@@ -416,8 +423,9 @@ schema id (FL23), so a record saved before flags validates and reads as no flags
 as an empty list when there are none, so Save edits and Mark reviewed carry the flags with no further work. The home of a
 film's flags is the study, not the record, because a film with no record (never edited, never marked reviewed) must still
 take a flag; the record holds a copy for the trainer. **A flag change rewrites only `flags`** in an existing record, with
-`saved_at`, `app_version` and the annotation left byte-identical, because an import treats the record with the later
-`saved_at` as the newer annotation and a film that was only flagged must not overwrite someone else's level edits. A film
+`saved_at`, `app_version` and the annotation left byte-identical, because `saved_at` keeps its meaning, when a person
+last saved the annotation: an import's `keep the newer` compares it to settle a level edited on both sides, and a film
+that was only flagged must not read as newly annotated. A re-run keeps it too (see "Re-runs keep hand work"). A film
 with no record gets none created. The rewrite takes its turn behind Save edits and Mark reviewed (`saving`, `writeEnded`),
 so it cannot put back levels a save has just replaced; once no write is in flight the `flags` in every record equal the
 flags on its study. **The schema file `docs/design/level-editor/label-record.schema.json` gained `flags`, and its top
@@ -429,11 +437,52 @@ is open (FL19), like the comment's read-only block; flags are set before opening
 film's record, its `comment` with it, into that film's folder in the bundle, beside the film and its model result;
 **Import bundle…** places it in the other library's `labels/` folder under a name that library chooses
 (`labelFileName`, so `-2` on a clash) and sets `labelFile` and `labelComment` on the new study. For a film the library
-already holds, a record saved later than the local one is written over it, under the local `labelFile`, and an older or
-equal one is skipped (B4). The record itself is unchanged, the same schema id; `saved_at` is what the rule reads. Flags
-are merged into the film either way and never move `saved_at` (see "The flags" above). See
+already holds (since 2026-12-12, superseding B4), the import merges the two films' hand work level by level over one
+model result and rebuilds the local record to describe the merged film, under the local `labelFile`, or a new name when
+the film had none; its `saved_at` is the later of the two records' when the bundle contributed anything, else the local
+one, and `saved_at` is also what `keep the newer` reads for a level edited on both sides. A merge that would change
+nothing is skipped. The record's schema is unchanged, the same schema id. Flags are merged into the film either way and
+never move `saved_at` (see "The flags" above). See
 [annotation bundles](bundles.md) for what a bundle holds, the identifiers warning (B3) and why to keep the bundle folder
 where it is (B5).
+
+**Re-runs keep hand work** (2026-12-12; spec `docs/superpowers/specs/2026-12-12-hand-work-reruns-import-design.md`,
+HW1–HW26; plan `docs/superpowers/plans/2026-12-12-hand-work-reruns-import.md`). Every run (the toolbar's Re-run, the
+run card, FILM UNAVAILABLE's Re-run, RUN WITH MARKS, a Segment batch and the Find tab's **Re-segment N selected**) reads
+the film's record first and keeps its hand work: a level that is `edited` or `manual`, or `not_visible` from the
+annotator, keeps its place and visibility, and every other level takes the new model's result (HW1, HW8). A level only
+switched off and on again (`annotator` + `segmented`) is not hand work.
+
+- **The numbers** are measured once over the merged film; a film with no hand level in its region gets exactly the
+  plain run's result (HW16).
+- **The review mark stays** only when no level the person did not edit moved more than 2 px from the film as last shown
+  (HW2, HW9); so re-running the same model keeps it. A film that loses it carries the reason `Re-run moved L3, L4 since
+  the review — check them` (heads named `Head 1`, `Head 2`) in its status reasons and the Measurements panel, until Mark
+  reviewed or the next run clears it (HW11).
+- **The record is rewritten** to describe the merged film (HW20, HW23): each hand level's state against the new model
+  (its `model_corners` the new model's), each other level `segmented` with the new mask's outline, the comment and
+  flags kept, and `saved_at` and `app_version` byte-identical. Only a record that exists is rewritten; a run creates
+  none. A rewrite that fails, or a record that changed during the run, leaves the file as it was and says so (`The
+  annotation file was not updated: …`); the merged result stands. REVERT on a hand level then gives the new model's
+  position.
+- **A film that is skipped and named**, its previous result untouched: one with unsaved edits (see "Entering and
+  leaving"); one whose record is damaged (it cannot be read, does not parse, or is not a record this app reads: `Could
+  not re-run: its annotation file is damaged.`), since the model must never run over hand work nobody can see (HW19); one
+  whose hand levels fall outside the new image (`Could not re-run: its hand levels fall outside the new image.`, HW25).
+  A record that is missing is no hand work: the film runs as a plain run.
+- **The interactive run says what happened** when hand levels were kept, the film was reviewed, or its record was not
+  updated: `Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.` or `…; L3 moved, so the
+  film is back in To Review.` (HW22). A first segmentation stays silent.
+
+**Re-segment N selected** on the Find tab, beside Segment, re-runs every ticked film, the segmented ones included (HW4).
+With nothing ticked it reads `Re-segment selected`, disabled, titled `Tick the studies to re-segment`. Its click asks
+first, in the bar: `Counting hand-edited films…`, then `Re-segment 2 films with the current models? Your hand-edited
+levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn't edit.`, with a clause for the
+films that will be skipped, and **Re-segment** and **Cancel**. Changing the ticks withdraws the prompt. While it runs
+the bar shows the batch's count and Stop, and it ends with `Re-segmented 2 of 2 films. · 2 kept their review mark`, then
+`· N back in To Review`, `· N skipped with unsaved edits: …`, `· N not re-run: … (reason)`, today's clauses and `· 1
+annotation file not updated: …` (`2 annotation files`), each only when it applies. It is disabled, and refuses, while an
+import runs; an import is refused while it runs.
 
 ## Window / level
 
@@ -506,8 +555,10 @@ write, so the film never reads Unsegmented in between: the Failed pill, the head
 FAILED card go, and Mark reviewed is enabled. The pill is Needs review's tint with Unsegmented's hollow dot (the dot
 means no model ran). A Hand-placed film sorts after Needs review and before Segmented, counts as TO REVIEW in the
 Studies summary, and Mark reviewed turns it Reviewed; Unmark reviewed returns it to Hand-placed. A later failed re-run
-reads Failed again, and a successful re-run makes it a model result again (its record stays; the levels then compare
-to the new model). A demo study never reads Hand-placed. A projection that measures nothing (a cervical or full-spine
+reads Failed again, and a successful re-run makes it a model result again (since 2026-12-12, HW6): every level placed
+by hand keeps its place and stays `manual` in the rewritten record, the levels never placed come from the model, and
+that unreviews a reviewed film, since levels appeared that its reviewer never saw. A film whose placed levels were never
+saved is skipped as unsaved instead (see "Entering and leaving"). A demo study never reads Hand-placed. A projection that measures nothing (a cervical or full-spine
 reading with no anterior side, R7) is not committed, so a film stays Failed until one is. Taking every level off again
 (Discard after placing, CLEAR on the only placed level, or unchecking it) leaves the film no result at all: nothing is
 sent to `/measure`, and the film returns to what the editor found when Edit was clicked: Failed with the failure it held then, or
@@ -555,3 +606,11 @@ the pure modules have unit tests (`test/levels`, `level-projection`, `level-hand
 through the real store and measure queue (R20) and Mark reviewed's record (`writeReviewRecord`, D19), and
 `test/film-window.test.js` drives the view's window
 (`renderer/film-window.js`) through the real store. The human gate (plan Task 15) is the owner's.
+
+Re-runs keeping hand work (2026-12-12): `tools/smoke/smoke-resegment.mjs` segments two synthetic copies of the sample
+film with the real models, moves L4 on one through the wiring and saves it, marks both reviewed, and re-segments both
+from the Find tab: the button and its prompt (Cancel, a changed tick withdrawing it), the hand L4 kept on the study and
+in the record with its `saved_at`, both marks kept and the closing toast; then a stashed editor skipped by name, a
+damaged record refusing the toolbar's Re-run, Mark reviewed clearing a `review_moved` line, and the button and an import
+refusing each other. `smoke-persist.mjs` checks that a same-film re-run keeps its review mark. The pure parts have unit
+tests in `test/hand-merge.test.js`, `test/hand-work-run.test.js` and `test/batch.test.js`.

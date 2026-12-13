@@ -398,8 +398,9 @@ L1–L5, S1, two femoral heads) with a visibility checkbox, a state badge and Pl
 (`renderer/components/level-editor.js`, the model `renderer/data/levels.js`, the wiring `renderer/level-editor.js`, the
 only writer of `state.levelEditor`). The stage places a missed level by clicks (4, 3 for C2, 2 for T1/S1, 1 for T4, 2–4
 rim points for a head), gives only the selected level handles, and nudges with the arrows; projected levels reach
-`study.geometry` through `/measure` as before, while T1, T4, visibility and rim points live only in the level model and
-the record. Save edits writes `userData/labels/<stem>.label.json` (schema `docs/design/level-editor/label-record.schema.json`;
+`study.geometry` through `/measure` as before, and so do T1 and T4 since 2026-10-22, projected on every region (T1's
+superior endplate as `t1_superior`, T4's centroid as `t4_centroid`), while visibility and rim points live only in the
+level model and the record. Save edits writes `userData/labels/<stem>.label.json` (schema `docs/design/level-editor/label-record.schema.json`;
 `labelFile` on the study; deleted and quarantined with it), and since gate feedback G6 (2026-10-12, D19, R40/R41) Mark
 reviewed writes the zero-change record of a film that has none (`writeReviewRecord`, sharing `writeRecord` with Save
 edits; `ad2b70b` and a records commit, unit 948/948, `smoke-levels.mjs` dom 112/112);
@@ -779,7 +780,7 @@ when none is found the backend logs `OCR: no Tesseract binary found ...` and eve
   Optional form fields `vertebra_model`, `femoral_model`, `s1_model` choose which model
   reads each structure; anything the backend does not offer is a 422, and omitted fields
   take the default.
-- `POST /measure` — geometry only, no image. Returns `{measurements, geometry}`.
+- `POST /measure` — geometry only, no image. Returns `{measurements, geometry, qc}` (`qc` the coverage record).
   Cheap, which is what makes live re-measurement after landmark correction practical.
 - `GET /models` — `{vertebrae: [...], femoral: [...], s1: [...]}`, the offered model ids.
 - `GET /health` — `{"status": "ok"}`.
