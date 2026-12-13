@@ -80,6 +80,10 @@ const STUDY_ID = 'SP-9000';
 // keeps (port spec 4): a real backend sentence (backend/film_detection.py) at a fixed time.
 const FAILED_ID = 'SP-9010';
 const SEEDED_FAILURE = { processingError: 'Automatic film detection was inconclusive. Choose cervical, lumbar or standing / full spine manually.', processingErrorAt: '2026-09-29T12:00:00.000Z' };
+// (2026-12-12, hand work through re-runs, HW2) The review mark seeded with that failure, so section E's re-run of the same
+// film with the same model can be seen to keep it: by phase restart the mark is already gone (the nudge settles through
+// measure-queue's writeStudy, which writes reviewedAt: null).
+const SEEDED_REVIEW = '2026-09-29T12:05:00.000Z';
 const SIDECAR = path.join(USER_DATA, 'predictions', `${STUDY_ID}.json`);
 // (2026-11-16, study-flags) The flags phase 1 puts on SP-9000: two spellings, one with a capital, in a chosen order.
 const PERSIST_FLAGS = ['Hardware', 'olif outcomes'];
@@ -755,10 +759,11 @@ try {
         check('the toolbar Re-run segmentation button is enabled before the re-run', stageBefore.rerunDisabled === false, stageBefore);
 
         // (2026-10-01, issue #39 port, P6 and port spec 4) A successful run writes processingError: null
-        // and processingErrorAt: null beside reviewedAt: null. Seeded through the store on this
-        // MEASURED study, which then reads Failed -- 1.0.13's rule: a failure outranks measurements --
-        // with the red region note; only the re-run below can clear it.
-        await cdp.evaluate(`import('./renderer/store.js').then((m) => m.setState((st) => ({ studies: st.studies.map((x) => (x.id === ${JSON.stringify(STUDY_ID)} ? { ...x, ...${JSON.stringify(SEEDED_FAILURE)} } : x)) })))`);
+        // and processingErrorAt: null. Seeded through the store on this MEASURED study, which then reads
+        // Failed -- 1.0.13's rule: a failure outranks measurements -- with the red region note; only the
+        // re-run below can clear it. (2026-12-12, HW2) The review mark is seeded with it: the re-run of
+        // the same film with the same model moves no level, so it keeps the mark.
+        await cdp.evaluate(`import('./renderer/store.js').then((m) => m.setState((st) => ({ studies: st.studies.map((x) => (x.id === ${JSON.stringify(STUDY_ID)} ? { ...x, ...${JSON.stringify(SEEDED_FAILURE)}, reviewedAt: ${JSON.stringify(SEEDED_REVIEW)} } : x)) })))`);
         await cdp.settle(150);
         const seeded = await storedStudy();
         const seededPill = await statusPill('.analysis-status .badge');
@@ -818,7 +823,7 @@ try {
 
         const afterRerun = await openStudy();
         check('the study still carries measurements and geometry after the re-run', Boolean(afterRerun && afterRerun.measurements && afterRerun.geometry), null);
-        check('the re-run cleared the review mark (studies-table spec 8.4, site 1)', Boolean(afterRerun) && afterRerun.reviewedAt === null, afterRerun ? afterRerun.reviewedAt : null);
+        check('the re-run kept the review mark (HW2: same film, same model)', Boolean(afterRerun) && afterRerun.reviewedAt === SEEDED_REVIEW, afterRerun ? afterRerun.reviewedAt : null);
         check('the re-run cleared the seeded processingError and processingErrorAt (port spec 4, the success commit)',
           Boolean(afterRerun) && afterRerun.processingError === null && afterRerun.processingErrorAt === null,
           afterRerun ? [afterRerun.processingError, afterRerun.processingErrorAt] : null);

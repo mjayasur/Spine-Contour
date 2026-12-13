@@ -815,7 +815,8 @@ into A. The native folder pickers are bypassed (plan PB7): the suite calls the F
 `importBundleFrom` and `confirmImport`, and writes each label record through the level editor's own
 `enterLevelEditor`, `setLevelComment`, `saveLevelEdits` and `exitNow` (`renderer/level-editor.js`). No model runs and
 no real film is read (`/measure` needs no graphs); every check is a DOM, store or file read and no screenshot is taken.
-Every selector is a `data-find-key`, a `data-study-id` or a class. Three phases, each on its own launch, in order:
+Every selector is a `data-find-key`, a `data-study-id` or a class. Five phases, each on its own launch, in order (d and
+e since 2026-12-12; see "The merged import: phases d and e" below):
 
 ```
 SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-a node tools/smoke/launch.mjs
@@ -827,32 +828,43 @@ node tools/smoke/cdp.mjs --quit
 SMOKE_KEEP_PROFILE=1 SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-a node tools/smoke/launch.mjs
 SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-a SMOKE_PHASE=c node tools/smoke/smoke-bundle.mjs > tools/smoke/out/smoke-bundle-c.txt 2>&1
 node tools/smoke/cdp.mjs --quit
+SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-d node tools/smoke/launch.mjs
+SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-d SMOKE_PHASE=d node tools/smoke/smoke-bundle.mjs > tools/smoke/out/smoke-bundle-d.txt 2>&1
+node tools/smoke/cdp.mjs --quit
+SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-e node tools/smoke/launch.mjs
+SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-bundle-e SMOKE_PHASE=e node tools/smoke/smoke-bundle.mjs > tools/smoke/out/smoke-bundle-e.txt 2>&1
+node tools/smoke/cdp.mjs --quit
 ```
 
 - **The environment.** Every launch also needs `SPINE_CONTOUR_PYTHON` (the main checkout's
   `.venv/Scripts/python.exe`) and, on this workstation, `TESSERACT_CMD` (the installed app's
   `resources/backend-runtime/_internal/ocr/tesseract.exe`); unset `ELECTRON_RUN_AS_NODE` if the shell exports it.
   The suite reads its profile from `SMOKE_USER_DATA`, else `SPINE_CONTOUR_USER_DATA`, else the phase's own folder
-  (`spine-contour-bundle-a` for a and c, `-b` for b, under `%TEMP%`). Run the suite lines from Git Bash, whose `>`
+  (`spine-contour-bundle-a` for a and c, `-b` for b, `-d` for d, `-e` for e, under `%TEMP%`). Run the suite lines from Git Bash, whose `>`
   writes the file as the suite prints it (PowerShell 5.1's re-encodes it; see the level editor suite's note).
-- **The two profiles.** A is fresh for phase a and KEPT for phase c (`SMOKE_KEEP_PROFILE=1`: phase c reads the
-  library phase a left in A's `studies.json`); B is fresh for phase b. Phase a and phase b each first check that their
-  profile holds no real study, so a launch without the wipe fails at once.
+- **The profiles.** A is fresh for phase a and KEPT for phase c (`SMOKE_KEEP_PROFILE=1`: phase c reads the
+  library phase a left in A's `studies.json`); B is fresh for phase b; D and E are fresh for phases d and e (neither
+  reuses A: phase c's cleanup empties it). Phases a, b, d and e each first check that their profile holds no real
+  study, so a launch without the wipe fails at once.
 - **The films and the bundles, all under `%TEMP%`.** `spine-contour-bundle-films\` holds the two canvas-drawn 600x800
   films (ruling S35: both are on disk, so the export streams and hashes both and every match in phases b and c is by
   `film_sha256` against a hashed local film): `bundle-segmented.png`, a grey film whose bytes are its sidecar's
   `image_png`, and `bundle-unsegmented.png`, a gradient. A's bundle is written under `spine-contour-bundle-out\` and
   B's under `spine-contour-bundle-out-b\`, each as `spine-contour-export-<YYYY-MM-DD>-<HHMM>`; the suite reads the
   folder actually created from the export's toast and hands it on in `tools/smoke/out/bundle-path.txt` (a → b) and
-  `tools/smoke/out/bundle-path-b.txt` (b → c).
+  `tools/smoke/out/bundle-path-b.txt` (b → c). Phases d and e draw their own films (each its own grey and caption, so
+  each hashes apart) into `spine-contour-bundle-films-d\`, and phase d exports each film alone (its row ticked) into
+  `spine-contour-bundle-out-d\`, reading each bundle's folder from its `Exported 1 study to …` toast.
 - **What each phase leaves for the next** (ruling S34; each phase's cleanup runs in `finally`, so a failing phase still
   does its own). Phase a leaves everything: its two studies, the sidecar, the record, the films and its bundle (it
   only resets the store keys it touched). Phase b removes profile B's studies, sidecars and records and keeps its
   bundle and its path file. Phase c removes profile A's studies, sidecars and records, the films folder, both bundle
-  folders and both path files. The two profile folders stay (the next fresh launch wipes them). A phase that fails
-  means a rerun from phase a: phase a wipes the films folder and its bundle parent before it starts, phase b its own.
-- **Ids** `SP-9400` (the segmented fixture) and `SP-9401` (the unsegmented film); `SP-9402`–`SP-9405` are reserved
-  for this suite and unused. B's imported studies take whatever `nextId` gives on B's library and are found by file
+  folders and both path files. Phases d and e each remove their own studies, sidecars (and any `.import-backup` copy),
+  records, films and bundles; neither leaves anything for another phase. The profile folders stay (the next fresh
+  launch wipes them). A phase among a–c that fails means a rerun from phase a: phase a wipes the films folder and its
+  bundle parent before it starts, phase b its own; d and e can be rerun alone.
+- **Ids** `SP-9400` (the segmented fixture) and `SP-9401` (the unsegmented film); `SP-9402`–`SP-9406` are phase d's
+  films and `SP-9407` phase e's (2026-12-12). B's imported studies take whatever `nextId` gives on B's library and are found by file
   name. The page-side helper is `window.__bundle` (`study(idOrName)`, `editor()`, a toast log fed by a read-only store
   subscription, `unsub`), installed by the suite as `smoke-levels.mjs` installs `window.__lv`.
 
@@ -869,9 +881,10 @@ studies to <%TEMP%>\spine-contour-bundle-out\spine-contour-export-<date>-<time>`
 folder holding `prediction.json` (its sidecar) and `bundle-segmented.label.json` with `comment` `from A`, both named
 in the manifest; the manifest's `prediction` and `label` null for SP-9401; A's `studies.json` holding both studies (the
 record, the comment and the mark) for phase c; the path file written. **Phase b** (18): profile B fresh and phase a's
-bundle on disk; `importBundleFrom` showing exactly `Import from <bundle>: 2 to add, 0 to update, 0 to skip. The films
-stay in this folder, so keep it where it is.` with the focus on `[data-find-key="import-cancel"]`; `confirmImport`
-toasting exactly `Imported 2 studies, updated 0, skipped 0`; two real studies, each with its `.studies-row` and its
+bundle on disk; `importBundleFrom` showing exactly `Import from <bundle>: 2 to add. The films stay in this folder, so
+keep it where it is.` (the 2026-12-12 form; before it, `2 to add, 0 to update, 0 to skip. …`) with the focus on
+`[data-find-key="import-cancel"]`; `confirmImport` toasting exactly `Imported 2 studies, merged 0, skipped 0` (before
+2026-12-12, `updated 0`); two real studies, each with its `.studies-row` and its
 `filePath` inside the bundle, on disk; the segmented one's row badge reading `Reviewed` and its `labelComment` `from
 A`; its sidecar at `<B>/predictions/<new id>.json` with `predictionMatchesStudy` holding against `api.loadPrediction`;
 opened from its row, its film restored from that sidecar (as in phase a); the store's `query` `from A` leaving exactly
@@ -881,7 +894,8 @@ label record.`), the study and B's record reading `from B`; Export all into `spi
 toast), B's bundle holding both films' digests and the record with `comment` `from B`; the path file written.
 **Phase c** (9; 30 since the study-flags work, see "Study flags sections" below, which also changes the two lines that
 follow: SP-9401 is now a film to flag, `… 0 to add, 1 to update, 1 to flag, 0 to skip. …` and `Imported 0 studies,
-updated 1, flagged 1, skipped 0`): profile A reloaded with SP-9400 (its record, `from A`, reviewed) and SP-9401; B's
+updated 1, flagged 1, skipped 0`; since 2026-12-12 the import is a merge, `… 1 to merge · 1 flags only.` and `Imported
+0 studies, merged 1, flagged 1, skipped 0`, see the next section): profile A reloaded with SP-9400 (its record, `from A`, reviewed) and SP-9401; B's
 bundle on disk;
 `importBundleFrom` showing `… 0 to add, 1 to update, 1 to skip. …` with the focus on Cancel; `confirmImport` toasting
 exactly `Imported 0 studies, updated 1, skipped 1 (already in the library: bundle-unsegmented.png)` (the unsegmented
@@ -893,6 +907,107 @@ exactly the two films. Each phase ends with the harness's no-console-errors chec
 **Known baseline** (2026-10-15, branch `worktree-annotation-round-2` at `50d6311` plus this suite; Windows 11, CPU
 processor; the three phases in order on fresh `%TEMP%` profiles as above, one app at a time; DOM, store and file reads
 only, no screenshots): phase a **17/17**, phase b **18/18**, phase c **9/9**.
+
+### The merged import: phases d and e (2026-12-12)
+
+Hand work through re-runs and imports (spec `docs/superpowers/specs/2026-12-12-hand-work-reruns-import-design.md`; plan
+`docs/superpowers/plans/2026-12-12-hand-work-reruns-import.md`, Task 11) made an import merge a film the library
+already holds instead of replacing it, and changed the texts the suite pins:
+
+- **The prompt** (ruling P8): `Import from <bundle>: `, then each count above 0, in this order and joined with ` · `:
+  `<m> to merge` (with ` (<c> conflict|conflicts)` when a level was edited on both sides), `<f> flags only`, `<a> to
+  add`, `<s> to skip`; then `.`, and the keep-the-folder sentence only when films are added. `promptText(dir, { merge,
+  conflicts, flags, add, skip })` builds it. Phase b's two prompts read `2 to add. …` and `1 flags only · 1 to add. …`;
+  phase c's `1 to merge · 1 flags only.`, `2 flags only.` and `1 flags only · 1 to skip.`
+- **The toast** reads `merged N` where it read `updated N`: phase b `Imported 2 studies, merged 0, skipped 0` and
+  `Imported 1 study, merged 0, flagged 1 …`; phase c `Imported 0 studies, merged 1, flagged 1, skipped 0` and
+  `Imported 0 studies, merged 0, flagged 2, skipped 0`.
+- **Phase c's first import is a merge (its comment only).** SP-9400's record is rebuilt, never copied: it holds B's
+  comment, A's levels (each level's state, source and corners, and the heads, as A's record had them) and `saved_at`
+  the later of the two records' (B's). Its flags check is now a check of its own, one check more.
+
+**Phase d** (50): profile D fresh; five synthetic films, each measured by the real `/measure`, exported alone and
+changed in this library before it is imported back.
+
+- `SP-9402`, a conflict (d1, d2): L4 and L2 moved 6 px and saved, exported; here L2 reverted and L4 moved 6 px
+  further, saved later. The prompt reads `1 to merge (1 conflict).` with the focus on Cancel; its five option boxes
+  (`Hand-edited levels from the bundle`, `Review marks`, `Comments`, `Flags` ticked, `Model results from the bundle
+  (replace this library's)` not) and the choice `Same level edited on both sides:` with `keep the newer` pressed (P21).
+  `keep this library's` pressed alone, Import, a MutationObserver over the bar catching every count it drew (`Merging
+  N of 1…` then `Writing N of 1…`, nothing else), the toast `Imported 0 studies, merged 1, skipped 0 · 1 conflict
+  settled: kept this library's`, the study and its record holding this library's L4 and the bundle's L2. L2 reverted
+  again, a fresh import settled by `keep the bundle's` (`… kept the bundle's`, both levels the bundle's). The same
+  bundle again: `Nothing to import: already in the library: merge-conflict.png`, no prompt (HW15).
+- `SP-9403`, a review mark (d3): marked reviewed (its zero-change record) and exported; here a newer result whose L3
+  sits 5 px right, not reviewed, with no annotation file. `1 to merge.`; in one evaluate the confirm is started and a
+  `beforeunload` dispatched (refused: `defaultPrevented`, the toast `Wait for the import to finish.`), the import
+  completes with `Imported 0 studies, merged 1, skipped 0 · 1 back in To Review`, and a second dispatch after it is
+  not refused. The film is not reviewed, carries `review_moved` `{ by: 'import', codes: ['L3'] }`, its Measurements
+  panel reads `L3 differs from the reviewed film — check it` and its row `Needs review`. The real window close stays
+  with the owner's check: a CDP `Page.close` has no user activation.
+- `SP-9404`, a bundle-base film whose record is not written (d4): a comment and a flag saved, exported; here the flag
+  gone and the stored result re-saved under a new id. `1 flags only.`; ticking Model results re-plans it as `1 to
+  merge.` (focus kept on the box); the annotation file rewritten on disk with a later `saved_at`; Import toasts
+  `Imported 0 studies, merged 0, skipped 0 · 1 not merged: merge-restored.png (changed during the import)`. The sidecar
+  on disk carries its old `prediction_id`, the study's `predictionId` is unchanged, no `.import-backup` is left, and the
+  annotation file is the one written meanwhile.
+- `SP-9405`, a failed local run (d5): exported with its stored result and no annotation file; here its run failed
+  (Failed, no stored result). `1 to merge.`, `Imported 0 studies, merged 1, skipped 0`; the row reads the bundle's
+  status, not Failed, the sidecar's `prediction_id` equals the study's `predictionId`, no `.import-backup`, and it
+  opens on its film restored from that sidecar.
+- `SP-9406`, a merge with no base (d6): placed by hand and marked reviewed (every placed level `manual`), exported
+  with no stored result; here a failed run over an older model result, opened on it (the viewer's prediction snapshot
+  recorded). `1 to merge.`, `Imported 0 studies, merged 1, skipped 0`; placed by hand again, reviewed, no failure, and
+  in edit mode RESET TO PREDICTION is disabled: the old snapshot was dropped.
+
+**Phase e** (9, P19): profile E fresh; `SP-9407` open on the Analysis screen. Idle, the toolbar's Re-run (`Re-run
+segmentation`) and Mark reviewed are enabled. With `setFlagsBusy('import')` called from the page: Re-run disabled and
+titled `Wait for the import to finish.`; Mark reviewed disabled with its note (`.analysis-review-note`) reading the
+same; Edit refused with that toast; both buttons clicked with their disabled flags lifted (Mark reviewed leaves the
+film unreviewed with no record, Re-run starts no run and toasts the sentence). `setFlagsBusy(null)` gives both back.
+
+**Known baseline** (2026-12-13, branch `claude/hand-work-reruns`, the five phases in order on fresh `%TEMP%` profiles as
+above, one app at a time; DOM, store and file reads only, no screenshots): phase a **19/19**, phase b **24/24**, phase c
+**38/38**, phase d **50/50**, phase e **9/9**.
+
+## Running the Re-segment suite
+
+`smoke-resegment.mjs` (2026-12-12, hand work through re-runs and imports, plan Task 11) drives re-runs that keep hand
+work against the real app and the real models (the ONNX graphs in `backend/onnx`, copied from an installed build when
+the checkout has none). Two studies, `SP-9350` and `SP-9351` (ids `SP-9350`–`SP-9359` are this suite's), both the
+`inject-study.js` sample film parked as the session's payload (no file on disk). One fresh launch:
+
+```
+SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-resegment node tools/smoke/launch.mjs
+SPINE_CONTOUR_USER_DATA=<%TEMP%>/spine-contour-resegment node tools/smoke/smoke-resegment.mjs > tools/smoke/out/smoke-resegment.txt 2>&1
+node tools/smoke/cdp.mjs --quit
+```
+
+It needs `SPINE_CONTOUR_PYTHON`, on this workstation `TESSERACT_CMD`, and `ELECTRON_RUN_AS_NODE` unset, as the bundle
+suite. The page-side helper is `window.__rs`. What it checks, in order: both films segmented by the Find tab's Segment
+button; A's L4 moved 5 px through the level editor's wiring and saved; both marked reviewed with Mark reviewed (B gets
+its zero-change record); with both ticked, `[data-find-key="resegment"]` reading `Re-segment 2 selected`, its prompt
+reading `Counting hand-edited films…` at once and then `Re-segment 2 films with the current models? Your hand-edited
+levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn't edit.`, Cancel giving the
+button back with the focus, B unticked withdrawing the prompt and the prompt back once it is ticked again; the
+re-segment run, during which Import bundle… is disabled and `importBundleFrom` refused (no prompt, no toast, no lock),
+A's hand L4 kept on the study and in its record (`saved_at` byte-identical, L4 `edited`), both films still reviewed and
+the toast `Re-segmented 2 of 2 films. · 2 kept their review mark`; A's editor stashed with an unsaved change (the
+toolbar's Re-run disabled, titled `Save or discard this film's edits before re-running`) and a Re-segment of A alone
+asking `… 1 film with unsaved edits will be skipped.` and ending `Re-segmented 0 of 1 film. · 1 skipped with unsaved
+edits: reseg-a`; `{` written into B's record, the toolbar's Re-run toasting `Could not re-run: its annotation file is
+damaged.` with B's result untouched; a seeded `review_moved` line shown as `Re-run moved L3 since the review — check
+it` and cleared by Mark reviewed; while a bundle import reads, the Re-segment button disabled and a forced click
+opening no prompt, enabled again once the import ends; no console errors. Cleanup in `finally` removes both studies,
+their stashed editor, sidecars and records, and the empty folder the refused import read.
+
+**Known baseline** (2026-12-13, branch `claude/hand-work-reruns`, a fresh launch, the CPU processor): **33/33**.
+
+**`smoke-persist.mjs` (2026-12-12, HW2).** Phase restart's section E re-runs SP-9000, the same film with the same model,
+so the re-run now keeps the review mark: the store patch that seeds the failure also seeds `reviewedAt:
+SEEDED_REVIEW` (`2026-09-29T12:05:00.000Z`; the nudge before it settles through measure-queue's `writeStudy`, which
+writes `reviewedAt: null`, so the mark has to be seeded), and the check `the re-run cleared the review mark` became `the
+re-run kept the review mark (HW2: same film, same model)`, asserting the seeded mark. The counts stay 46 then 60.
 
 ## Running the reviewer navigation suite
 
