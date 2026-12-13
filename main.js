@@ -709,7 +709,10 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', () => {
+// (Plan 2026-12-12 Task 10) The backend stops on will-quit, which Electron emits only once every window has closed,
+// not on before-quit, which comes before the windows are asked: a bundle import in flight cancels the close through
+// its beforeunload listener, and the quit with it, and its measuring calls still need the backend.
+app.on('will-quit', () => {
   quitting = true;
   stopBackend();
 });

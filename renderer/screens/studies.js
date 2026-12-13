@@ -24,7 +24,8 @@ import { el, mount } from '../dom.js';
 import { getState, setState, subscribe } from '../store.js';
 import {
   selectFile, pathForFile, deletePrediction, deleteLabelRecord, persistenceDisabledReason, chooseFolder, exportBundle,
-  readBundle, hashFilms, importBundle, loadLabelRecord, readLabelRecord, predictionFacts,
+  readBundle, hashFilms, importBundle, readLabelRecord, predictionFacts, measure, backupPredictions,
+  settlePredictionBackups,
 } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { displayStatus } from '../data/status.js';
@@ -37,8 +38,12 @@ import { seedFields } from '../data/seeding.js';
 import { withIds, toggleId, selectedVisible, rowsToExport } from '../data/parameters.js';
 import {
   planExport, exportMessage, localFilmHash, planImport, applyImport, importPromptText, importMessage,
-  nothingToImportMessage,
+  nothingToImportMessage, DEFAULT_IMPORT_OPTIONS,
 } from '../data/bundle.js';
+import {
+  CHANGED_DURING_IMPORT, stillPlanned, actionsToPlace, settleRequest, measureMerges, writeMerges,
+} from '../data/import-merge.js';
+import { hasModelResult } from '../data/predictions.js';
 import { appVersion } from '../data/label-record.js';
 import {
   planBatch, progressText, WAIT_FOR_BATCH, WAIT_FOR_RUN, planResegment, resegmentPromptText, COUNTING_TEXT,
@@ -59,10 +64,10 @@ import { checkbox } from '../components/checkbox.js';
 import { filterMenu } from '../components/filter-menu.js';
 import { statusBadge, unsupportedViewBadge } from '../components/status-badge.js';
 import { startBatch, stopBatch, startResegment } from '../batch.js';
-import { setFilePayload, releaseStudy } from './analysis.js';
-import { forgetPrediction, getPrediction } from '../components/viewer.js';
+import { setFilePayload, releaseStudy, storedImageFacts } from './analysis.js';
+import { forgetPrediction, getPrediction, replaceMeasured } from '../components/viewer.js';
 import {
-  hasStashedEditor, forgetLevelEditor, syncRecordFlags, recordWritesSettled, editorHoldsEdits,
+  forgetLevelEditor, syncRecordFlags, recordWritesSettled, editorHoldsEdits, replaceLabelRecord,
 } from '../level-editor.js';
 import { mountParameters } from './parameters.js';
 import { REGION_CHOICES, planRegionChange, applyRegionChange, regionChangePrompt, regionChangeToast } from '../data/region-change.js';
@@ -646,12 +651,19 @@ let bulkFlags = null;
 let exporting = false;
 // True while an import reads the bundle and the local films and records, or places the confirmed files (bundle spec
 // 5.3–5.8); like `exporting`, only the flow's own `finally` ends it. `pendingImport` is the plan the inline prompt
-// confirms, `{ dir, plan, studies }`, or null: `studies` is the library list the plan was computed against, and
-// update() withdraws the prompt once the store holds another (ruling S26), because the plan's new ids and its matches
-// were made against that list. `importButton` is the dropzone's Import bundle…, which update() does not rebuild.
+// confirms, `{ dir, inputs, options, plan, studies }`, or null: `inputs` are what importBundleFrom read (planImport's
+// arguments but the options), `options` the prompt's boxes and conflict choice, `plan` planImport over both, and
+// `studies` the library list the plan was computed against; update() withdraws the prompt once the store holds another
+// (ruling S26), because the plan's new ids and its matches were made against that list. (Plan 2026-12-12 Task 10) Every
+// toggle assigns a NEW pendingImport, re-planned from `inputs` without reading anything again: the repaint gate
+// compares it by reference. `importButton` is the dropzone's Import bundle…, which update() does not rebuild.
 let importing = false;
 let pendingImport = null;
 let importButton = null;
+// (Plan 2026-12-12 Task 10; design section 3) The confirm's progress while it measures and writes the merged films,
+// `{ phase: 'measuring' | 'writing', done, total }`, else null. A NEW object at each step, listed in update()'s key
+// BEFORE bulkFlags (the key's last two slots are rewritten in place by position). Only confirmImport sets it.
+let importProgress = null;
 // (2026-10-19, header filters; spec section 3.2) The column whose header menu is open, or null: one menu at a time.
 // Module scope like confirmingId and listed in update()'s key with it. `menuShows` is what the open menu was last
 // drawn from (its column's offered values and ticks, as JSON), so update() can close it when something else changes
@@ -663,7 +675,7 @@ let menuWriting = false;
 subscribe((state) => {
   // Navigation withdraws an open prompt, an open editor and an open header menu along with the mount (opening a film
   // closes the menu, spec 3.2). The import prompt goes too: a plan left pending while a study is opened in edit mode
-  // would update it on return (its `editing` set is the click's).
+  // would merge over it on return (its `unsaved` set is the click's).
   if (state.screen !== 'studies') {
     mounted = null; confirmingId = null; confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
     editingSubject = null; editingFlags = null;
@@ -1187,28 +1199,64 @@ async function readLocalHashes(locals, names) {
   return hashes;
 }
 
-// PB3's second read: the label record of every local real study with one whose film digest or file name a bundle
-// entry shares (ruling S27, a superset of what planImport's rule needs), `{ [id]: { saved_at, image_sha256 }|null }`.
-// null is what the main process resolves for a record that is missing or does not parse: the study counts as having
-// none, so the bundle's record replaces a damaged one. A read that REJECTS (the file locked or not permitted) is a
-// record that is there and could not be read (ruling S42): `{ saved_at: null, image_sha256: null }`, whose unknown
-// time is never older, so the entry is skipped as already in the library rather than written over an unknown record.
-async function readLocalRecords(locals, { names, hashes }, localHashes) {
+// Whether a local real study may be one of the bundle's films: its film digest or its file name is one a bundle entry
+// carries (ruling S27, a superset of what planImport's matching needs). Only these are read for the plan.
+const importCandidate = (study, { names, hashes }, localHashes) => hashes.has(localHashes[study.id]) || names.has(study.fileName);
+
+// PB3's second read (plan 2026-12-12 Task 10): the label record of every candidate study with one, read whole through
+// read-label-record, `{ [id]: { status: 'ok', record } | { status: 'missing' } | { status: 'damaged' } }`. A read that
+// REJECTS (the file locked or not permitted) is damaged for that film alone (P14, HW19): the planner skips it as
+// `annotation file damaged` rather than merging over a record nobody could read.
+async function readLocalRecords(locals, keys, localHashes) {
   const records = {};
   for (const study of locals) {
     if (typeof study.labelFile !== 'string' || study.labelFile === '') continue;
-    if (!hashes.has(localHashes[study.id]) && !names.has(study.fileName)) continue;
-    let record;
+    if (!importCandidate(study, keys, localHashes)) continue;
     try {
-      record = await loadLabelRecord(study.labelFile);
+      const read = await readLabelRecord(study.labelFile);
+      records[study.id] = ['ok', 'missing', 'damaged'].includes(read?.status) ? read : { status: 'damaged' };
     } catch (_error) {
-      records[study.id] = { saved_at: null, image_sha256: null };
-      continue;
+      records[study.id] = { status: 'damaged' };
     }
-    records[study.id] = record
-      ? { saved_at: record.saved_at ?? null, image_sha256: record.image?.sha256 ?? null } : null;
   }
   return records;
+}
+
+// (Plan 2026-12-12 Task 10, P16) The facts of each candidate's stored result (prediction-facts: its id, image size and
+// geometry), for the films with a model result or committed landmark edits, `{ [id]: facts|null }`. Facts are kept only
+// when the sidecar is the study's own (`predictionId` equal, absent read as null on both sides): a stored result that is
+// not the study's (a cut-off import, a failed save) is never merged over, so the planner takes the bundle's instead. A
+// read that rejects is null for that film alone.
+async function readLocalFacts(locals, keys, localHashes) {
+  const facts = {};
+  for (const study of locals) {
+    if (!importCandidate(study, keys, localHashes)) continue;
+    if (!hasModelResult(study) && study.qc?.manual_edits?.landmarks !== true) continue;
+    let read = null;
+    try {
+      read = await predictionFacts(study.id);
+    } catch (_error) {
+      read = null;
+    }
+    facts[study.id] = read && (read.predictionId ?? null) === (study.predictionId ?? null) ? read : null;
+  }
+  return facts;
+}
+
+// (HW12, design section 4.6) The candidates with unsaved edits, read the way the Re-segment confirm reads them: an
+// editor holding the film's levels, or committed landmark edits made after its last save, tested against the old model
+// (the prediction snapshot, else the stored result's facts) and the parsed annotation file. Against `state`, the store
+// as it is once every read is in.
+function unsavedIds(state, locals, keys, localHashes, { localRecords, localFacts }) {
+  const ids = new Set();
+  for (const study of locals) {
+    if (!importCandidate(study, keys, localHashes)) continue;
+    const read = localRecords[study.id];
+    const oldModel = getPrediction(study.id)?.geometry ?? localFacts[study.id]?.geometry ?? null;
+    const record = read?.status === 'ok' ? read.record : null;
+    if (hasUnsavedEdits({ held: editorHoldsEdits(state, study.id), study, oldModel, record })) ids.add(study.id);
+  }
+  return ids;
 }
 
 // The import minus the folder picker, exported so the smoke suite can drive it without the native dialog (PB7). Silent
@@ -1216,9 +1264,13 @@ async function readLocalRecords(locals, { names, hashes }, localHashes) {
 // each. `importing` is set before the first await (the button reads Importing…, S30) and refuses the bar's other
 // actions and the film add paths meanwhile (S25, S28); both Delete prompts are withdrawn. The bundle is read, then the
 // local digests and records PB3 names, then planImport over the library as it was at the click. A library that changed
-// during the reads makes the plan stale and says so (S29); otherwise a plan with nothing to add or update is a toast,
-// anything else waits in the bar's inline prompt for Import or Cancel. The api's rejections are display-ready
-// sentences, toasted as is.
+// during the reads makes the plan stale and says so (S29); otherwise a plan with nothing to add, merge or flag is a
+// toast, anything else waits in the bar's inline prompt for Import or Cancel. The api's rejections are display-ready
+// sentences, toasted as is. (Plan 2026-12-12 Task 10) The reads for the merge come before the plan: the candidates'
+// records whole, their stored results' facts (their own only, P16), and which of them hold unsaved edits (HW12). None of
+// these rejects the whole import: a read that fails is damaged, or null, for that film alone. The prompt opens with
+// DEFAULT_IMPORT_OPTIONS. A run, a batch (Segment or Re-segment) or a bulk delete refuses the import (barBlocked), as
+// the button is disabled for them.
 export async function importBundleFrom(dir) {
   const state = getState();
   if (exporting || pendingImport || barBlocked(state)) return; // barBlocked holds `importing` (S25)
@@ -1237,19 +1289,21 @@ export async function importBundleFrom(dir) {
     const keys = bundleKeys(bundle.entries);
     const localHashes = await readLocalHashes(locals, keys.names);
     const localRecords = await readLocalRecords(locals, keys, localHashes);
-    // A study open in edit mode, or with an unsaved editor stashed, is left alone (spec 5.4): its levels are not yet
-    // on disk, and an update would release them.
-    const editing = new Set(locals.filter((study) => hasStashedEditor(study.id)).map((study) => study.id));
-    if (state.editing && typeof state.openId === 'string') editing.add(state.openId);
-    const plan = planImport({ bundle, studies: state.studies, localHashes, localRecords, editing });
+    const localFacts = await readLocalFacts(locals, keys, localHashes);
+    // A film with unsaved edits is left alone (HW12; spec 5.4): its levels are not yet on disk, and a merge would
+    // release them.
+    const unsaved = unsavedIds(getState(), locals, keys, localHashes, { localRecords, localFacts });
+    const inputs = { bundle, studies: state.studies, localHashes, localRecords, localFacts, unsaved };
+    const options = { ...DEFAULT_IMPORT_OPTIONS };
+    const plan = planImport({ ...inputs, options });
     // Ruling S29: its ids and matches were made against the list read at the click; one changed meanwhile (a subject
     // typed in place) is not offered, and the person is told why nothing appeared.
     if (getState().studies !== state.studies) {
       showToast('The library changed while the bundle was being read. Import it again.');
-    } else if (plan.add.length + plan.update.length + plan.flag.length === 0) {
+    } else if (nothingToImport(plan)) {
       showToast(nothingToImportMessage(plan));
     } else {
-      pendingImport = { dir, plan, studies: state.studies };
+      pendingImport = { dir, inputs, options, plan, studies: state.studies };
       confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
       confirmingId = null;
       refreshTable('[data-find-key="import-cancel"]');
@@ -1263,72 +1317,235 @@ export async function importBundleFrom(dir) {
   }
 }
 
+// (Plan 2026-12-12 Task 10) A plan with nothing to add, merge or flag. importBundleFrom never offers one (its toast is
+// nothingToImportMessage), and a toggle that leaves nothing shows that message in the prompt and disables Import:
+// importPromptText has no all-zero sentence.
+function nothingToImport(plan) {
+  return plan.add.length + plan.merge.length + plan.flag.length === 0;
+}
+
 function cancelImport() {
   pendingImport = null;
   refreshTable('[data-find-key="import-bundle"]');
 }
 
-// The prompt's Import, exported for the smoke suite (PB7). The main process places the confirmed files and stops at
-// the first action whose write to the data folder fails (PB5); only what it placed is applied. An action whose bundle
-// file was gone or damaged by then, or whose calibration the store refused, was skipped whole (ruling S38): it is
-// counted under skipped as malformed, named by its film, and neither added nor updated. Each placed update is treated
-// as re-run first --
-// its editor state, its prediction snapshot and its cached film and bitmaps go -- so the next open reads the new
-// sidecar and record (PB4). Then ONE setState patches the library as it is now (a subject typed meanwhile is kept), so
-// the store never names a file that is not on disk; the persistence subscriber in renderer/main.js saves it. A
-// rejection (persistence off, an invalid request) applies nothing. Ruling S28 (a): a placed add whose planned id the
-// library took meanwhile (a Workspace load on another screen) is not applied, so no two studies share an id, and the
-// toast names it. Its placed files stay on disk as orphans that a re-import replaces: the add is planned again under a
-// new id and the same record name, and its calibration reference is saved again. Until then the sidecar under the
-// taken id is never read for the film-only study holding that id (predictionMatchesStudy needs a result), and that
-// study's own run overwrites it.
+// (Plan 2026-12-12 Task 10; design section 3, HW5) An option box or the conflict choice changed: a NEW pendingImport,
+// re-planned from what importBundleFrom read (planImport over `inputs` with the new options; nothing is read again),
+// then the prompt is redrawn with focus on the control that changed.
+function setImportOption(patch, key) {
+  if (!pendingImport) return;
+  const options = { ...pendingImport.options, ...patch };
+  pendingImport = { ...pendingImport, options, plan: planImport({ ...pendingImport.inputs, options }) };
+  refreshTable(`[data-find-key="${key}"]`);
+}
+
+// The confirm's fixed sentences and reasons. Never an error's own message: a file error can carry a path.
+const WAIT_FOR_IMPORT = 'Wait for the import to finish.';
+const BACKUP_FAILED = 'its saved segmentation could not be read';
+const NOT_PLACED = 'its files could not be placed';
+const RESTORE_FAILED = 'its own stored result could not be put back';
+const IMPORT_STOPPED = 'The import stopped part-way. Import the bundle again to finish it.';
+// The least time between two redraws of the import's count (see confirmImport's progress).
+const PROGRESS_PAINT_MS = 200;
+
+// The prompt's Import, exported for the smoke suite (PB7). (Plan 2026-12-12 Task 10; design section 4.8, P7, P19, P20,
+// PB4) In this order:
+// 1. The locks (`importing`, the flags lock, which also locks the Analysis screen), and a beforeunload listener that
+//    refuses to close the window while the import runs, then every label-record write in flight ends.
+// 2. Every merge is measured (data/import-merge.js measureMerges): geometry only, nothing on disk changes. A film that
+//    fails is named and goes no further.
+// 3. Each bundle-base merge still in has its own stored result copied aside by the main process. A film whose copy
+//    failed is named and goes no further: the bundle's result is never placed over a result that cannot be put back.
+// 4. The files are placed (actionsToPlace: the adds' actions and those of the merges still in). A merge whose sent
+//    action was not placed is named and goes no further; a merge that had no action (most local-base ones) goes on.
+//    Ruling S28 (a): a placed add whose planned id the library took meanwhile (a Workspace load on another screen) is
+//    not applied, so no two studies share an id, and the toast names it. Its placed files stay on disk as orphans that a
+//    re-import replaces: the add is planned again under a new id and the same record name, and its calibration
+//    reference is saved again. Until then the sidecar under the taken id is never read for the film-only study holding
+//    that id (predictionMatchesStudy needs a result), and that study's own run overwrites it. Ruling S38: an add whose
+//    bundle files were gone or damaged by then is skipped whole and counted under skipped as malformed.
+// 5. Each merge still in has its annotation file written (writeMerges, with the stored result's image facts).
+// 6. ONE synchronous block: the patches whose film is still as planned are applied (one that changed is named); each
+//    applied film's editor goes, and its prediction snapshot and cached film go (a bundle or no base) or its measured
+//    geometry is replaced (a local base); then ONE setState patches the library as it is now (a subject typed
+//    meanwhile is kept), so the store never names a file that is not on disk.
+// 7. The backups are settled once: the bundle-base films placed but not applied get their own stored result back (or
+//    the placed one removed when they had none); every other copy is dropped. A film whose result could not be put
+//    back is named.
+// 8. Every film the import touched has its label record's flags brought in line with its study.
+// 9. The closing toast.
+// Steps 4-8 run inside a try that never rethrows: on a throw the backups are settled once (unless step 7 already
+// started), with nothing counted applied before the state change, then a fixed sentence is toasted and step 9 is not
+// reached. The finally removes the listener and releases the locks. A rejection before step 4 (persistence off, an
+// invalid request) places nothing and is toasted as is.
 export async function confirmImport() {
   const live = getState();
   if (!pendingImport || exporting || barBlocked(live)) return; // barBlocked holds `importing` (S25)
-  const { dir, plan } = pendingImport;
+  // A choice that leaves nothing to import keeps the prompt up with Import disabled (its text says so).
+  if (nothingToImport(pendingImport.plan)) return;
+  const { dir, plan, options } = pendingImport;
   pendingImport = null;
+  const merges = plan.merge;
+  const notMerged = [];
+  const drop = (item, reason) => { notMerged.push({ id: item.id, fileName: item.fileName, reason }); };
+  let placedIds = [];
+  let applied = new Map();
+  let backups = {};
+  let stateApplied = false;
+  let settled = false;
+  // Electron cancels a close whose beforeunload is cancelled: the import's files and its one state change must not be
+  // cut off half-way (main.js stops the backend only on will-quit, once a quit has gone ahead).
+  const holdClose = (event) => {
+    event.preventDefault();
+    event.returnValue = false;
+    showToast(WAIT_FOR_IMPORT);
+  };
+  // A new importProgress at every step; the bar is redrawn at most every PROGRESS_PAINT_MS and at each pass's last step,
+  // because each redraw rebuilds the whole Find list (2300 rows in the owner's library) and a pass of films that need
+  // no measuring call steps without yielding.
+  let paintedAt = 0;
+  const progress = (phase) => (done, total) => {
+    importProgress = { phase, done, total };
+    const now = Date.now();
+    if (done < total && now - paintedAt < PROGRESS_PAINT_MS) return;
+    paintedAt = now;
+    refreshTable();
+  };
   // (2026-11-16, the final review, M6) The locks are set inside the try, so only its finally can be the one to end them.
   try {
     importing = true;
     setFlagsBusy('import');
+    window.addEventListener('beforeunload', holdClose);
+    if (merges.length > 0) importProgress = { phase: 'measuring', done: 0, total: merges.length };
     refreshTable();
     // (2026-11-16, the final review, I1) A flag update still walking its films ends before the placement replaces any
     // record, so no older local record plus new flags can be written over a record the bundle has just placed.
     await recordWritesSettled();
-    // (2026-11-16, study flags) A plan of flags alone has no files to place: nothing is sent, nothing is placed.
-    const result = plan.actions.length === 0 ? { placed: [] } : await importBundle({ dir, actions: plan.actions });
-    const reported = Array.isArray(result?.placed) ? result.placed : [];
-    const taken = new Set(getState().studies.map((study) => study.id));
-    const lost = plan.add.filter((item) => reported.includes(item.id) && taken.has(item.id));
-    const placedIds = reported.filter((id) => !lost.some((item) => item.id === id));
-    const placed = new Set(placedIds);
-    for (const { id } of plan.update) {
-      if (placed.has(id)) { forgetLevelEditor(id); forgetPrediction(id); releaseStudy(id); }
+
+    const { measured, failed: measureFailed } = await measureMerges(merges, {
+      measure, getState, held: editorHoldsEdits, onProgress: progress('measuring'),
+    });
+    notMerged.push(...measureFailed);
+    const kept = new Set(merges.filter((item) => measured.has(item.id)).map((item) => item.id));
+
+    const bundleBase = merges.filter((item) => item.base === 'bundle' && kept.has(item.id)).map((item) => item.id);
+    if (bundleBase.length > 0) {
+      try {
+        backups = (await backupPredictions(bundleBase)) ?? {};
+      } catch (_error) {
+        backups = {};
+      }
     }
-    setState({ studies: applyImport(getState().studies, plan, placedIds) });
-    const added = plan.add.filter((item) => placed.has(item.id));
-    // Every film the import touched has its label record's flags brought in line with its study: an update has just
-    // replaced the record with the sender's. This is syncRecordFlags, not setStudyFlags, which refuses while the
-    // import lock is held, and not syncFlagsAndReport, whose own toast the closing toast below would replace at once
-    // (ruling 14): the count of records that failed goes into the import's own message.
-    const synced = await syncRecordFlags([
-      ...plan.update.filter((item) => placed.has(item.id)).map((item) => item.id),
-      ...added.map((item) => item.id),
-      ...plan.flag.map((item) => item.id),
-    ]);
+    for (const item of merges) {
+      if (item.base !== 'bundle' || !kept.has(item.id) || ['saved', 'none'].includes(backups[item.id])) continue;
+      kept.delete(item.id);
+      drop(item, BACKUP_FAILED);
+    }
+
+    let result = null;
+    let lost = [];
+    let added = [];
+    let synced = { failed: [] };
+    try {
+      // (2026-11-16, study flags) A plan of flags alone has no files to place: nothing is sent, nothing is placed.
+      const actions = actionsToPlace(plan, kept, backups);
+      result = actions.length === 0 ? { placed: [] } : await importBundle({ dir, actions });
+      placedIds = Array.isArray(result?.placed) ? [...result.placed] : [];
+      const taken = new Set(getState().studies.map((study) => study.id));
+      lost = plan.add.filter((item) => placedIds.includes(item.id) && taken.has(item.id));
+      placedIds = placedIds.filter((id) => !lost.some((item) => item.id === id));
+      const placed = new Set(placedIds);
+      const sent = new Set(actions.map((action) => action.id));
+      for (const item of merges) {
+        if (!kept.has(item.id) || !sent.has(item.id) || placed.has(item.id)) continue;
+        kept.delete(item.id);
+        drop(item, NOT_PLACED);
+      }
+
+      const toWrite = merges.filter((item) => kept.has(item.id));
+      importProgress = toWrite.length > 0 ? { phase: 'writing', done: 0, total: toWrite.length } : null;
+      refreshTable();
+      const written = await writeMerges(toWrite, measured, {
+        imageFacts: storedImageFacts, replaceLabelRecord, getState, held: editorHoldsEdits, onProgress: progress('writing'),
+      });
+      notMerged.push(...written.failed);
+      importProgress = null;
+
+      // Step 6: one synchronous block, no await (PB4).
+      const now = getState();
+      const ready = new Map();
+      for (const item of toWrite) {
+        if (!written.patches.has(item.id)) continue;
+        if (stillPlanned(item, now, { held: editorHoldsEdits(now, item.id) })) ready.set(item.id, written.patches.get(item.id));
+        else drop(item, CHANGED_DURING_IMPORT);
+      }
+      applied = ready;
+      for (const item of toWrite) {
+        if (!applied.has(item.id)) continue;
+        forgetLevelEditor(item.id);
+        if (item.base === 'local') {
+          replaceMeasured(item.id, applied.get(item.id).geometry);
+        } else {
+          forgetPrediction(item.id);
+          releaseStudy(item.id);
+        }
+      }
+      setState({ studies: applyImport(getState().studies, plan, placedIds, applied) });
+      stateApplied = true;
+
+      // Step 7: the backups settle once. A restore whose backup is gone deletes the sidecar, so never twice.
+      const request = settleRequest(merges, placedIds, applied, backups);
+      settled = true;
+      if (request.restore.length + request.discard.length > 0) {
+        const outcome = (await settlePredictionBackups(request)) ?? {};
+        for (const id of request.restore) {
+          if (outcome[id] !== 'failed') continue;
+          const at = notMerged.findIndex((entry) => entry.id === id);
+          if (at >= 0) notMerged[at] = { ...notMerged[at], reason: RESTORE_FAILED };
+          else drop(merges.find((item) => item.id === id), RESTORE_FAILED);
+        }
+      }
+
+      // Step 8: every film the import touched has its label record's flags brought in line with its study: a merged
+      // record was written with the live flags, an add's is the sender's. This is syncRecordFlags, not setStudyFlags,
+      // which refuses while the import lock is held, and not syncFlagsAndReport, whose own toast the closing toast below
+      // would replace at once (ruling 14): the count of records that failed goes into the import's own message.
+      added = plan.add.filter((item) => placed.has(item.id));
+      synced = await syncRecordFlags([...applied.keys(), ...added.map((item) => item.id), ...plan.flag.map((item) => item.id)]);
+    } catch (_error) {
+      if (!settled) {
+        settled = true;
+        try {
+          const request = settleRequest(merges, placedIds, stateApplied ? applied : new Map(), backups);
+          if (request.restore.length + request.discard.length > 0) await settlePredictionBackups(request);
+        } catch (_settleError) {
+          // Dropped: the fixed sentence below is what the person reads.
+        }
+      }
+      showToast(IMPORT_STOPPED);
+      return;
+    }
+
+    const mergedItems = merges.filter((item) => applied.has(item.id));
     const failed = result?.failed ?? null;
-    // Never the SP-nnnn id: the record id is shown nowhere a person looks (user rule 2026-09-12; ruling S31).
-    const filmName = (item) => item?.entry.study.fileName ?? 'a study';
-    const planned = [...plan.add, ...plan.update];
-    const stoppedOn = failed ? planned.find((item) => item.id === failed.id) : null;
+    // Never the SP-nnnn id: the record id is shown nowhere a person looks (user rule 2026-09-12; ruling S31). A merge is
+    // named by the library's own file name, an add by the bundle's.
+    const filmName = (item) => item?.fileName ?? item?.entry?.study?.fileName ?? 'a study';
+    const stoppedOn = failed ? [...plan.add, ...merges].find((item) => item.id === failed.id) : null;
     // Ruling S38: placeImport never reports a skipped action as placed, so it is in neither count above.
     const skippedIds = new Set((Array.isArray(result?.skipped) ? result.skipped : []).map((item) => item?.id));
-    const skippedAtPlacement = planned.filter((item) => skippedIds.has(item.id))
+    const skippedAtPlacement = plan.add.filter((item) => skippedIds.has(item.id))
       .map((item) => ({ fileName: filmName(item), reason: 'malformed' }));
     const message = importMessage({
       added: added.length,
-      updated: plan.update.filter((item) => placed.has(item.id)).length,
+      merged: mergedItems.length,
       flagged: plan.flag.length,
+      // HW10: a film whose bundle mark failed counts even when it was not reviewed here.
+      unreviewed: mergedItems.filter((item) => item.markLost).length,
+      conflicts: mergedItems.reduce((sum, item) => sum + (item.conflicts?.length ?? 0), 0),
+      choice: options?.conflict ?? DEFAULT_IMPORT_OPTIONS.conflict,
+      notMerged,
+      bundleLevelsRefused: plan.bundleLevelsRefused ?? [],
       recordsFailed: synced.failed.length,
       skipped: [...plan.skip, ...skippedAtPlacement],
       withoutFilm: added.filter((item) => item.entry.filmPath == null).map((item) => item.entry.study.fileName),
@@ -1340,6 +1557,8 @@ export async function confirmImport() {
   } catch (error) {
     showToast(error?.message || 'The import failed.');
   } finally {
+    window.removeEventListener('beforeunload', holdClose);
+    importProgress = null;
     importing = false;
     setFlagsBusy(null);
     refreshTable(ifFocusDropped('[data-find-key="import-bundle"]'));
@@ -1718,22 +1937,48 @@ export function render(state) {
     const targets = selectedVisible(real, live.paramSelected);
     // The import prompt (bundle spec 5.5) takes the bar's place as the Delete prompt does (S25), so nothing else on
     // the bar is reachable while it waits; checked first, though starting an import withdraws a Delete prompt.
+    // (Plan 2026-12-12 Task 10; design section 3, HW5, P21) Under its counts, the option boxes and the choice for a
+    // level edited on both sides; each toggle re-plans (setImportOption) and the counts redraw. A choice that leaves
+    // nothing to import says so in place of the counts, and Import is disabled until a box brings something back.
     if (pendingImport) {
+      const { plan, options, dir } = pendingImport;
+      const empty = nothingToImport(plan);
+      const box = (key, option, label) => checkbox({
+        key, keyAttr: 'data-find-key', label, checked: options[option] === true,
+        onChange: (event) => setImportOption({ [option]: event.target.checked }, key),
+      });
+      const choice = (key, value, label) => el('button', {
+        type: 'button', class: 'model-choice-btn', 'data-find-key': key, 'aria-pressed': options.conflict === value ? 'true' : 'false',
+        onClick: () => setImportOption({ conflict: value }, key),
+      }, label);
       return el('div', { class: 'studies-filters' },
         el('div', {
           class: 'studies-bulk-prompt', role: 'group', 'aria-label': 'Confirm importing the bundle',
           'data-find-key': 'import-prompt',
           onKeydown: (event) => { if (event.key === 'Escape') { event.preventDefault(); cancelImport(); } },
         },
-          el('span', {}, importPromptText(pendingImport.plan, pendingImport.dir)),
-          el('button', {
-            type: 'button', class: 'btn btn-small', 'data-find-key': 'import-confirm', disabled: blocked || exporting,
-            onClick: () => confirmImport(),
-          }, 'Import'),
-          el('button', {
-            type: 'button', class: 'btn btn-small studies-bulk-cancel', 'data-find-key': 'import-cancel',
-            onClick: () => cancelImport(),
-          }, 'Cancel')));
+          el('span', {}, empty ? nothingToImportMessage(plan) : importPromptText(plan, dir)),
+          el('div', { class: 'studies-import-options' },
+            box('import-levels', 'levels', 'Hand-edited levels from the bundle'),
+            box('import-marks', 'marks', 'Review marks'),
+            box('import-comments', 'comments', 'Comments'),
+            box('import-flags', 'flags', 'Flags'),
+            box('import-models', 'models', 'Model results from the bundle (replace this library\'s)')),
+          el('div', { class: 'studies-import-options' },
+            el('span', { id: 'studies-import-conflict' }, 'Same level edited on both sides:'),
+            el('div', { class: 'model-choice', role: 'group', 'aria-labelledby': 'studies-import-conflict' },
+              choice('import-conflict-newer', 'newer', 'keep the newer'),
+              choice('import-conflict-library', 'library', 'keep this library\'s'),
+              choice('import-conflict-bundle', 'bundle', 'keep the bundle\'s'))),
+          el('div', { class: 'studies-import-actions' },
+            el('button', {
+              type: 'button', class: 'btn btn-small', 'data-find-key': 'import-confirm', disabled: blocked || exporting || empty,
+              onClick: () => confirmImport(),
+            }, 'Import'),
+            el('button', {
+              type: 'button', class: 'btn btn-small studies-bulk-cancel', 'data-find-key': 'import-cancel',
+              onClick: () => cancelImport(),
+            }, 'Cancel'))));
     }
     if (confirmingSelected) {
       const n = confirmingSelected.length;
@@ -1841,7 +2086,15 @@ export function render(state) {
     ...REGION_CHOICES.map(([value, label]) => el('option', { value }, label)));
 
     let action;
-    if (live.batch) {
+    if (importProgress && !live.batch) {
+      // (Plan 2026-12-12 Task 10; design section 3) The import's own count while it measures and writes the merged
+      // films. No Stop: the import runs to its one state change (PB4), and the window refuses to close meanwhile.
+      const { phase, done, total } = importProgress;
+      action = el('div', { class: 'studies-progress', 'data-find-key': 'import-progress' },
+        el('span', { class: 'studies-progress-spinner', 'aria-hidden': 'true' }),
+        el('span', { class: 'studies-progress-text' },
+          phase === 'writing' ? `Writing ${done} of ${total}…` : `Merging ${done} of ${total}…`));
+    } else if (live.batch) {
       // Batch count plus live backend stages. Stop finishes the film in flight;
       // the sidebar can also cancel the current image and stop the batch.
       action = el('div', { class: 'studies-progress', 'data-find-key': 'progress' },
@@ -1998,10 +2251,11 @@ export function render(state) {
     // stops repainting for it. openMenu is the LAST entry on purpose (2026-10-19, final review; R16):
     // menuClosedInPlace() below rewrites that one slot when an outside press closes the menu without a
     // rebuild. (2026-12-12, plan Task 8) confirmingResegment is module scope too, and sits BEFORE bulkFlags:
-    // bulkClosedInPlace() and menuClosedInPlace() rewrite the last two slots by position.
+    // bulkClosedInPlace() and menuClosedInPlace() rewrite the last two slots by position. (Plan 2026-12-12 Task 10)
+    // importProgress likewise, after confirmingResegment: a new object at each step of the import's count.
     const key = [live.studies, live.query, live.running, confirmingId, confirmingSelected, confirmingRegion, editingSubject,
       editingFlags, exporting, importing, pendingImport, live.deletingStudies, live.flagsBusy, live.paramSelected, live.batch,
-      live.findSort, live.findFilters, confirmingResegment, bulkFlags, openMenu];
+      live.findSort, live.findFilters, confirmingResegment, importProgress, bulkFlags, openMenu];
     if (sameKey(key, lastKey)) return;
     lastKey = key;
     // The summary always describes the whole library, not the filtered view, and counts with
@@ -2053,8 +2307,13 @@ export function render(state) {
       // The key is escaped: a header menu's keys carry stored values (a workspace path, a view typed by hand).
       // (2026-11-16, study flags) A flag's row leaves the list when its last holder loses it: focus goes to the box.
       // (2026-12-12, plan Task 8) Re-segment is replaced by the progress group as Segment is; Stop still lands on
-      // Segment.
-      const fallback = { segment: 'stop', stop: 'segment', resegment: 'stop' }[focusKey]
+      // Segment. (Plan 2026-12-12 Task 10) The import prompt's controls keep their keys across each toggle's redraw;
+      // when the prompt itself is gone (Import pressed, the plan withdrawn), focus lands on Segment, the bar's action.
+      const fallback = {
+        segment: 'stop', stop: 'segment', resegment: 'stop', 'import-levels': 'segment', 'import-marks': 'segment',
+        'import-comments': 'segment', 'import-flags': 'segment', 'import-models': 'segment',
+        'import-conflict-newer': 'segment', 'import-conflict-library': 'segment', 'import-conflict-bundle': 'segment',
+      }[focusKey]
         ?? (focusKey.startsWith('bulk-flag-') ? 'bulk-flag-input' : null);
       const byKey = (host, k) => host.querySelector(`[data-find-key="${CSS.escape(k)}"]`);
       const target = byKey(barHost, focusKey) ?? byKey(tableHost, focusKey)
