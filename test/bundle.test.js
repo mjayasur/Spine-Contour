@@ -387,6 +387,12 @@ const calibrationOf = source_sha256 => ({
   version: 1, coordinate_space: 'original_image', source_sha256, width: 100, height: 100,
   status: 'not_found', candidates: [], selected_index: null,
 });
+// A reference a person corrected by hand: a `mm` reference 50 px long (the smallest corrected one normalizeCalibration keeps).
+const correctedOf = (source_sha256, mm = 10) => ({
+  version: 1, coordinate_space: 'original_image', source_sha256, width: 100, height: 100, status: 'corrected',
+  candidates: [{ endpoints: [[10, 10], [10, 60]], value_mm: mm, length_px: 50, status: 'accepted' }],
+  selected_index: 0, spacing: { row_mm: mm / 50, column_mm: mm / 50, source: 'manual_reference' },
+});
 
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -1385,6 +1391,93 @@ test('a bundle base that changes only the region is a merge', () => {
   const [item] = run('full_spine').merge;
   assert.equal(item.base, 'bundle');
   assert.equal(item.studyPatch.region, 'full_spine');
+});
+
+// (Task 9 fix round 1, I9-B1) The line a lost mark leaves (HW11) survives a repeat import (HW15): with no mark lost the
+// film keeps this library's line, whatever the base; a mark lost again keeps the line when it already names every code.
+test('a mark this import broke keeps its line through a repeat import, Model results ticked or not', () => {
+  for (const models of [true, false]) {
+    const study = segmentedLocal('SP-1000', { reviewedAt: day(3) });
+    const entry = entryFor('film', { hash: HASH_A, record: withHand(labelRecord(day(12)), { L2: handBody(940, 600, 900) }), prediction: true });
+    const options = { models };
+    const [item] = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) }, options }).merge;
+    assert.equal(item.base, models ? 'bundle' : 'local');
+    assert.deepEqual([item.reviewedAt, item.markLost, item.reviewMoved], [null, true, { by: 'import', codes: ['L2'] }], `models ${models}`);
+    const done = confirmedMerge(item, study);
+    assert.deepEqual(done.study.qc.review_moved, { by: 'import', codes: ['L2'] });
+
+    const second = mergeOf(done.study, entry, {
+      localRecords: { 'SP-1000': okRecord(done.record) }, localFacts: { 'SP-1000': models ? entry.model : factsOf(study) }, options,
+    });
+    assert.deepEqual(second.skip, [{ fileName: 'film.png', reason: ALREADY }], `models ${models}: the stored line stays as it is`);
+    assert.deepEqual([second.merge, second.flag, second.actions], [[], [], []]);
+  }
+});
+
+test('both marks lost: a repeat import keeps the line the first import wrote, Model results ticked or not', () => {
+  for (const models of [true, false]) {
+    const study = segmentedLocal('SP-1000', { reviewedAt: day(3) });
+    // The bundle's reviewer saw its own L2 edit and an L3 5 px from where this film's result has it.
+    const entry = entryFor('film', {
+      hash: HASH_A, record: withHand(labelRecord(day(12)), { L2: handBody(940, 600, 900) }), prediction: true,
+      study: { reviewedAt: day(4), geometry: lumbarResult({ moved: { L2: 40, L3: 5 } }), measurements: MEASURED },
+    });
+    const options = { models };
+    const [item] = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) }, options }).merge;
+    assert.deepEqual([item.reviewedAt, item.markLost, item.reviewMoved], [null, true, { by: 'import', codes: ['L2', 'L3'] }], `models ${models}`);
+    const done = confirmedMerge(item, study);
+
+    // Only the bundle's mark is tested now, and it names L3 alone: the line already names it, so it stays.
+    const second = mergeOf(done.study, entry, {
+      localRecords: { 'SP-1000': okRecord(done.record) }, localFacts: { 'SP-1000': models ? entry.model : factsOf(study) }, options,
+    });
+    assert.deepEqual(second.skip, [{ fileName: 'film.png', reason: ALREADY }], `models ${models}`);
+    assert.deepEqual([second.merge, second.flag, second.actions], [[], [], []]);
+    assert.deepEqual(done.study.qc.review_moved, { by: 'import', codes: ['L2', 'L3'] }, 'never narrowed');
+  }
+
+  // A line that does not name every code the lost mark gives is replaced.
+  const study = segmentedLocal('SP-1000', { qc: { ...MODEL_QC, review_moved: { by: 'import', codes: ['L5'] } } });
+  const entry = entryFor('film', {
+    hash: HASH_A, record: labelRecord(day(12)), study: { reviewedAt: day(4), geometry: lumbarResult({ moved: { L3: 5 } }), measurements: MEASURED },
+  });
+  const [item] = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) } }).merge;
+  assert.deepEqual(item.reviewMoved, { by: 'import', codes: ['L3'] });
+  const rerun = segmentedLocal('SP-1000', { qc: { ...MODEL_QC, review_moved: { by: 'rerun', codes: ['L3', 'L4'] } } });
+  const [again] = mergeOf(rerun, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(rerun) } }).merge;
+  assert.deepEqual(again.reviewMoved, { by: 'import', codes: ['L3'] }, 'a re-run\'s line is not an import\'s');
+});
+
+// (Task 9 fix round 1, I9-B2; design call 5) A reviewed reference in the bundle comes in over a film with none, even
+// when nothing else about the film changes.
+test('a bundle\'s corrected calibration comes in over an automatic one when nothing else differs', () => {
+  const study = segmentedLocal('SP-1000', { calibration: calibrationOf(HASH_A) });
+  const entry = entryFor('film', { hash: HASH_A, record: labelRecord(day(12)), calibration: true, study: { calibration: correctedOf(HASH_A) } });
+  const inputs = { localRecords: { 'SP-1000': localRecord(day(10)) }, localFacts: { 'SP-1000': factsOf(study) } };
+  const first = mergeOf(study, entry, inputs);
+  assert.deepEqual(first.merge.map(item => item.id), ['SP-1000']);
+  assert.deepEqual(first.actions, [
+    { kind: 'update', dir: 'film', id: 'SP-1000', prediction: null, deleteLocalPrediction: false, label: null, calibration: 'calibration.json' },
+  ]);
+  const [item] = first.merge;
+  assert.equal(item.calibration.status, 'corrected');
+  assert.deepEqual(item.studyPatch, { calibration: item.entry.study.calibration });
+
+  const done = confirmedMerge(item, study);
+  const second = mergeOf(done.study, entry, { ...inputs, localRecords: { 'SP-1000': okRecord(done.record) } });
+  assert.deepEqual(second.skip, [{ fileName: 'film.png', reason: ALREADY }], 'placed once');
+  assert.deepEqual([second.merge, second.actions], [[], []]);
+
+  const same = mergeOf(study, entryFor('film', { hash: HASH_A, record: labelRecord(day(12)), calibration: true, study: { calibration: calibrationOf(HASH_A) } }), inputs);
+  assert.deepEqual(same.skip.map(skip => skip.reason), [ALREADY], 'the same reference: nothing to place');
+  assert.deepEqual(same.actions, []);
+
+  for (const own of [correctedOf(HASH_A, 20), { ...calibrationOf(HASH_A), status: 'cleared' }]) {
+    const reviewed = segmentedLocal('SP-1000', { calibration: own });
+    const kept = mergeOf(reviewed, entry, { ...inputs, localFacts: { 'SP-1000': factsOf(reviewed) } });
+    assert.deepEqual(kept.skip.map(skip => skip.reason), [ALREADY], `${own.status}: this library's reference stays`);
+    assert.deepEqual([kept.merge, kept.actions], [[], []]);
+  }
 });
 
 test('applyImport applies a local-base merge that had no action', () => {

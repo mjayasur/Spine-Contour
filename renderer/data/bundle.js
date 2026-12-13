@@ -333,6 +333,27 @@ const sameLine = (a, b) => (a ?? null) === null ? (b ?? null) === null
   : isObject(b) && a.by === b.by && Array.isArray(a.codes) && Array.isArray(b.codes)
     && a.codes.length === b.codes.length && a.codes.every((code, i) => code === b.codes[i]);
 
+// (Task 9 fix round 1, I9-B1) The review_moved line a merged film ends with (HW11, HW15): when this import loses a mark,
+// the new `lost` line, unless the film already carries a line by the same cause naming every code of it, which is kept;
+// when the film ends reviewed, none; otherwise the line the film already carries, whatever the base.
+function mergedLine({ lost, reviewed, carried }) {
+  const line = isObject(carried) ? structuredClone(carried) : null;
+  if (lost) {
+    const covers = line !== null && line.by === lost.by && Array.isArray(line.codes) && lost.codes.every(code => line.codes.includes(code));
+    return covers ? line : lost;
+  }
+  return reviewed ? null : line;
+}
+
+// Two JSON values (as a calibration reference is) are the same: equal primitives, or arrays and plain objects with the
+// same keys holding the same values.
+function sameJson(a, b) {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+}
+
 // The later of two review dates (the first on a tie or when one does not parse).
 const laterMark = marks => marks.reduce((best, mark) => {
   const time = Date.parse(mark.at);
@@ -458,8 +479,10 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
   const surviving = marks.filter(mark => mark.moved.length === 0);
   const reviewedAt = surviving.length > 0 ? laterMark(surviving).at : null;
   const markLost = marks.length > 0 && surviving.length === 0;
-  const reviewMoved = markLost ? { by: 'import', codes: LEVEL_CODES.filter(code => marks.some(mark => mark.moved.includes(code))) }
-    : reviewedAt !== null ? null : (qcBase?.review_moved ?? null);
+  const reviewMoved = mergedLine({
+    lost: markLost ? { by: 'import', codes: LEVEL_CODES.filter(code => marks.some(mark => mark.moved.includes(code))) } : null,
+    reviewed: reviewedAt !== null, carried: local.qc?.review_moved,
+  });
 
   // Step 7: the comment and the flags.
   const localComment = local.labelComment ?? null;
@@ -470,8 +493,10 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
   const flags = options.flags ? mergeFlags(local.flags, incomingFlags({ study, record: bundleRecord }, inUse)) : localFlags;
   const flagsChange = flags.length > localFlags.length;
 
-  // Step 9: a film the bundle leaves as it is.
+  // Step 9: a film the bundle leaves as it is. (I9-B2) A reference the bundle would place that differs from the film's
+  // own is a change: a corrected one comes in over an automatic one even when nothing else differs (design call 5).
   const unchanged = studyRegion({ ...local, ...studyPatch, geometry: after }) === studyRegion(local)
+    && !(placesCalibration && !sameJson(study.calibration ?? null, local.calibration ?? null))
     && reviewMoves({ before: local.geometry ?? null, after, beforeRegion: studyRegion(local), afterRegion: studyRegion(local), tolerance: 1e-6 }).length === 0
     && recordHolds(localRecord ? handLevels(localRecord) : {}, combined.hand)
     && comment === localComment && reviewedAt === (local.reviewedAt ?? null) && sameLine(reviewMoved, local.qc?.review_moved)
