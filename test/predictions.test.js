@@ -40,3 +40,15 @@ test('hasStoredImage: false for a film placed by hand, one with no result, a dem
   assert.equal(hasStoredImage(undefined), false);
   assert.equal(hasStoredImage(null), false);
 });
+
+import { hasModelResult } from '../renderer/data/predictions.js';
+
+test('hasModelResult is a model run that did not fail and was not placed by hand', () => {
+  const run = { measurements: { SS: 1 }, geometry: { region: 'lumbar' }, predictionId: 'run-1', qc: null };
+  assert.equal(hasModelResult(run), true);
+  assert.equal(hasModelResult({ ...run, processingError: 'boom' }), false);
+  assert.equal(hasModelResult({ ...run, predictionId: null, qc: null }), false, 'placed by hand');
+  assert.equal(hasModelResult({ ...run, predictionId: null, qc: { models: { vertebrae: 'unet' } } }), true, 'pre-1.0.10 run');
+  assert.equal(hasModelResult({ ...run, measurements: null }), false);
+  assert.equal(hasModelResult({ ...run, geometry: null }), false);
+});

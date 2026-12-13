@@ -262,6 +262,21 @@ export function changedPoints(code, geometry, modelGeometry) {
   return points.filter(([, at]) => !near(at(geometry), at(modelGeometry), SAME_EPS)).map(([key]) => key);
 }
 
+/**
+ * Whether two geometries of one level agree within `tolerance` pixels (default 2), part by part: a point by Euclidean
+ * distance, a head's radius by its change. Null and undefined are the same (`== null`): a part absent on both sides
+ * agrees, a part present on one side only does not. Two absent levels agree; one absent does not. Pure.
+ */
+export function pointsWithin(code, a, b, tolerance = 2) {
+  if (a == null || b == null) return a == null && b == null;
+  return pointsOf(code).every(([key, at]) => {
+    const p = at(a), q = at(b);
+    if (p == null || q == null) return p == null && q == null;
+    if (key === 'radius') return Math.abs(p - q) <= tolerance;
+    return Math.hypot(p[0] - q[0], p[1] - q[1]) <= tolerance;
+  });
+}
+
 const BADGES = new Map([
   ['segmented', { className: 'badge badge-seg', label: 'Segmented' }],
   ['edited', { className: 'badge badge-ok', label: 'Edited' }],

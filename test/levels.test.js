@@ -1971,3 +1971,34 @@ test('unsavedCount ignores the geometry of a level hidden in both, and counts a 
   assert.equal(unsavedCount(editorOf({ visible: true, geometry: G }, { visible: false, geometry: null })), 1);
   assert.equal(unsavedCount(editorOf({ visible: true, geometry: H }, { visible: true, geometry: G })), 1);
 });
+
+import { pointsWithin } from '../renderer/data/levels.js';
+
+test('pointsWithin measures each point by Euclidean distance', () => {
+  const at = (dx, dy) => ({ superior: [[10 + dx, 10 + dy], [20, 10]], inferior: [[10, 30], [20, 30]] });
+  assert.equal(pointsWithin('L3', at(0, 0), at(1.9, 0)), true);
+  assert.equal(pointsWithin('L3', at(0, 0), at(2.1, 0)), false);
+  assert.equal(pointsWithin('L3', at(0, 0), at(1.5, 1.5)), false); // 2.12 px
+});
+
+test('pointsWithin counts a part present on one side only as moved, and two nulls as equal', () => {
+  const full = { superior: [[10, 10], [20, 10]], inferior: [[10, 30], [20, 30]] };
+  assert.equal(pointsWithin('L3', full, { superior: full.superior, inferior: null }), false);
+  assert.equal(pointsWithin('L3', null, null), true);
+  assert.equal(pointsWithin('L3', full, null), false);
+});
+
+test('pointsWithin treats a null part like a missing one', () => {
+  const c7 = { superior: [[10, 10], [20, 10]], inferior: [[10, 30], [20, 30]], centroid: null };
+  assert.equal(pointsWithin('C7', c7, { ...c7 }), true);
+  assert.equal(pointsWithin('C7', c7, { ...c7, centroid: [15, 20] }), false);
+  const c2 = { inferior: [[10, 30], [20, 30]], centroid: null };
+  assert.equal(pointsWithin('C2', c2, { ...c2 }), true);
+  assert.equal(pointsWithin('C2', c2, { ...c2, centroid: [15, 20] }), false);
+});
+
+test('pointsWithin compares a head by centre distance and radius change', () => {
+  const head = (x, r) => ({ center: [x, 50], radius: r, rim: null });
+  assert.equal(pointsWithin('FH1', head(100, 20), head(101.9, 21.9)), true);
+  assert.equal(pointsWithin('FH1', head(100, 20), head(100, 22.5)), false);
+});
