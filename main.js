@@ -5,7 +5,7 @@ const fsPromises = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, sidecarFacts, backupFile, settleBackup } = require('./store-io.js');
+const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, sidecarFacts, backupFile, settleBackup, settleLists } = require('./store-io.js');
 const { isStudyId, isLabelFileName, exportBundle, readBundle, hashFiles, placeImport } = require('./bundle-io.js');
 const { scanFolder } = require('./scan-folder.js');
 const { postForm, normalizePerformance, normalizeProcessors } = require('./backend-client.cjs');
@@ -224,12 +224,16 @@ ipcMain.handle('predict', async (event, request) => {
   }
 });
 
+// (Final review FW-3) Bounded like /processors and /decode, so a stalled backend cannot hold an import's measuring pass,
+// a re-run or the editor's measure queue for ever: each of those already turns a rejection into its own per-film
+// failure. A minute, so a slow machine is not cut off.
 ipcMain.handle('measure', async (_event, geometry) => {
   if (!backendBaseUrl) throw new Error('The bundled backend is not ready.');
   const response = await fetch(`${backendBaseUrl}/measure`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(geometry),
+    signal: AbortSignal.timeout(60000),
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
@@ -413,15 +417,17 @@ ipcMain.handle('backup-predictions', async (_event, ids) => {
   return out;
 });
 
+// Each id is settled once: settleLists drops repeats and never discards an id it restores (final review M4-1).
 ipcMain.handle('settle-prediction-backups', async (_event, request) => {
   const out = {};
+  const { restore, discard } = settleLists(request);
   const settle = async (ids, op) => {
-    for (const id of Array.isArray(ids) ? ids : []) {
+    for (const id of ids) {
       try { out[id] = await settleBackup(predictionPath(id), backupPath(id), op); } catch (_error) { out[id] = 'failed'; }
     }
   };
-  await settle(request && request.restore, 'restore');
-  await settle(request && request.discard, 'discard');
+  await settle(restore, 'restore');
+  await settle(discard, 'discard');
   return out;
 });
 

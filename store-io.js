@@ -105,6 +105,17 @@ async function settleBackup(src, backup, op) {
   return 'removed';
 }
 
+// (Final review M4-1) The ids settle-prediction-backups works through, each once: `restore` then `discard`, each list
+// without repeats, and an id named in both only restored, never discarded (a discard first would delete the very copy
+// its restore puts back). Anything that is not a list reads as empty. The import's caller already sends disjoint
+// lists; this keeps a later caller from losing a film's own result.
+function settleLists(request) {
+  const list = value => (Array.isArray(value) ? [...new Set(value)] : []);
+  const restore = list(request && request.restore);
+  const restored = new Set(restore);
+  return { restore, discard: list(request && request.discard).filter(id => !restored.has(id)) };
+}
+
 function writeStudyStore(storePath, studies) {
   return writeJsonAtomic(storePath, { version: STORE_VERSION, studies });
 }
@@ -140,4 +151,4 @@ async function readStudyStore(storePath) {
 }
 
 module.exports = { STORE_VERSION, isValidStoreShape, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic,
-  readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup };
+  readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup, settleLists };

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, access, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { STORE_VERSION, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup } from '../store-io.js';
+import { STORE_VERSION, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup, settleLists } from '../store-io.js';
 
 const dirs = [];
 
@@ -254,4 +254,13 @@ test('backupFile and settleBackup copy aside, put back, remove and discard', asy
   // an unreadable source is failed, not none
   await mkdir(path.join(dir, 'SP-1001.json'));
   assert.equal(await backupFile(path.join(dir, 'SP-1001.json'), path.join(dir, 'SP-1001.json.import-backup')), 'failed');
+});
+
+test('settleLists names each id once and never discards one it restores (final review M4-1)', () => {
+  assert.deepEqual(settleLists({ restore: ['SP-1', 'SP-2', 'SP-1'], discard: ['SP-3', 'SP-3', 'SP-2', 'SP-4'] }),
+    { restore: ['SP-1', 'SP-2'], discard: ['SP-3', 'SP-4'] });
+  assert.deepEqual(settleLists({ restore: [], discard: ['SP-3', 'SP-3'] }), { restore: [], discard: ['SP-3'] });
+  assert.deepEqual(settleLists({ restore: 'SP-1', discard: null }), { restore: [], discard: [] }, 'anything not a list is empty');
+  assert.deepEqual(settleLists(null), { restore: [], discard: [] });
+  assert.deepEqual(settleLists(undefined), { restore: [], discard: [] });
 });
