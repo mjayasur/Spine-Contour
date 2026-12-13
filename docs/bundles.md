@@ -225,7 +225,8 @@ newer-wins gate for the film as a whole.
 | held; that study has unsaved edits: open in edit mode, its editor left unsaved by opening another study, or edits committed after its last Save edits (HW12) | skipped, `being edited` |
 | held; its annotation file on this computer cannot be read (another program holds it open), does not parse, or is not a record this app reads (HW19, P14) | skipped, `annotation file damaged` |
 | held; its own hand levels on this computer fall outside the base image (P3) | skipped, `hand levels outside the image` |
-| held; it has a model result whose stored result cannot be read, the bundle has none, and either side has a hand level it would show (P16) | skipped, `its saved segmentation is missing` |
+| held; it has a model result whose stored result is missing or not its own, the bundle has none, and either side has a hand level it would show or an annotation file the merge would rewrite (P16; final review FW-4) | skipped, `its saved segmentation is missing` |
+| held; its own stored result is there but could not be read (another program holds it open, or the file is not a stored result), and it would have been the base (final review FW-5) | skipped, `its saved segmentation could not be read` |
 | `study.json` or a named label record missing or damaged, a model result or scale reference damaged, or a path outside its folder | skipped, `malformed` |
 
 **The base** (HW13) is a model result:
@@ -234,8 +235,11 @@ newer-wins gate for the film as a whole.
 2. else this library's, when the film here has one (not failed, not placed by hand) whose stored result can be read and
    is the study's own;
 3. else the bundle's, when it has one: a film whose run failed here, one never segmented, one placed by hand, or one
-   whose stored result is not its own takes the bundle's result;
-4. else none: the film is hand levels only, and reads Hand-placed afterwards.
+   whose stored result is missing or not its own takes the bundle's result;
+4. else this library's earlier result, for a film whose last run failed but which still holds the result an earlier
+   run left, when that stored result is the study's own: the film keeps its levels and its failure mark (final review
+   FW-7);
+5. else none: the film is hand levels only, and reads Hand-placed afterwards.
 
 This library's base is its stored result, never the study's geometry, which already shows the film's own edits (P16).
 When the bundle's result is the base, its stored result is placed for the film (HW14), and the study takes the bundle's
@@ -280,7 +284,9 @@ with the reason `L3 differs from the reviewed film — check it` (or `L3, L4 dif
 reasons and the Measurements panel, and counts in the toast's `back in To Review`, even when its levels do not change.
 Mark reviewed clears the line. Importing the same bundle again keeps the line the film already carries (ruling I9-B1).
 
-**The comment**, when `Comments` is ticked: the bundle's when this library's is empty, else the newer record's.
+**The comment**, when `Comments` is ticked: the bundle's when this library's is empty, else the newer record's. This
+library's comment is the one in its annotation file, as the editor reads it; the study's copy counts only for a film
+with no annotation file (final review FW-6).
 **Flags**, when `Flags` is ticked: merged as below.
 
 **The annotation file** is rebuilt to describe the merged film (never copied from the bundle): under the study's own

@@ -185,8 +185,8 @@ export async function deleteLabelRecord(name) {
 }
 
 // (hand-work-reruns) Reads that tell a missing annotation file from a damaged one (`{ status, record? }`) and give a
-// stored result's id, image size and geometry without its images (`null` when there is none). Callers treat a
-// rejection (no bridge) as damaged and null. The backup and settle channels copy a film's own stored result aside
+// stored result's id, image size and geometry without its images, telling a missing sidecar from one that could not be
+// read the same way (`{ status, facts? }`, final review FW-5). Callers treat a rejection (no bridge) as damaged. The backup and settle channels copy a film's own stored result aside
 // during an import and put it back or drop the copy (P20); they write, so they are gated like every other write.
 export async function readLabelRecord(name) { return invoke('readLabelRecord', name); }
 export async function predictionFacts(id) { return invoke('predictionFacts', id); }

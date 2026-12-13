@@ -115,7 +115,8 @@ const echo = async (request) => ({ measurements: { SS: 42 }, geometry: structure
 
 /**
  * The bridge: `predict` answers `answer` (a geometry) and counts; `measure` records each request (`measureWith`
- * replaces the echo); a label folder over `files`; `predictionFacts` gives `oldModel`'s geometry; `loadPrediction`
+ * replaces the echo); a label folder over `files`; `predictionFacts` gives `oldModel`'s geometry (prediction-facts'
+ * `{ status: 'ok', facts }`, else `{ status: 'missing' }`: final review FW-5); `loadPrediction`
  * gives `sidecar`. `overrides` replace any channel.
  */
 function makeBridge({ answer, files = new Map(), oldModel = null, sidecar = null, measureWith = echo, overrides = {} } = {}) {
@@ -132,7 +133,10 @@ function makeBridge({ answer, files = new Map(), oldModel = null, sidecar = null
     loadLabelRecord: async (name) => (files.has(name) ? structuredClone(files.get(name)) : null),
     saveLabelRecord: async (name, record) => { calls.saveLabelRecord.push({ name, record: structuredClone(record) }); files.set(name, structuredClone(record)); },
     deleteLabelRecord: async () => {},
-    predictionFacts: async () => { calls.predictionFacts += 1; return oldModel ? { predictionId: 'p-old', width: WIDTH, height: HEIGHT, geometry: structuredClone(oldModel) } : null; },
+    predictionFacts: async () => {
+      calls.predictionFacts += 1;
+      return oldModel ? { status: 'ok', facts: { predictionId: 'p-old', width: WIDTH, height: HEIGHT, geometry: structuredClone(oldModel) } } : { status: 'missing' };
+    },
     decodeFilm: async () => { throw new Error('no original in this test'); },
     ...overrides,
   };

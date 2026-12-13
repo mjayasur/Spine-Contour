@@ -43,7 +43,7 @@ import {
 import {
   CHANGED_DURING_IMPORT, stillPlanned, actionsToPlace, settleRequest, lostAdds, measureMerges, writeMerges,
 } from '../data/import-merge.js';
-import { hasModelResult } from '../data/predictions.js';
+import { hasStoredImage } from '../data/predictions.js';
 import { appVersion } from '../data/label-record.js';
 import {
   planBatch, progressText, WAIT_FOR_BATCH, WAIT_FOR_RUN, planResegment, resegmentPromptText, COUNTING_TEXT,
@@ -1037,7 +1037,8 @@ async function countResegment(ids, token) {
       oldModel = getPrediction(id)?.geometry ?? null;
       if (!oldModel) {
         try {
-          oldModel = (await predictionFacts(id))?.geometry ?? null;
+          const read = await predictionFacts(id);
+          oldModel = read?.status === 'ok' ? read.facts?.geometry ?? null : null;
         } catch {
           oldModel = null;
         }
@@ -1223,22 +1224,29 @@ async function readLocalRecords(locals, keys, localHashes) {
 }
 
 // (Plan 2026-12-12 Task 10, P16) The facts of each candidate's stored result (prediction-facts: its id, image size and
-// geometry), for the films with a model result or committed landmark edits, `{ [id]: facts|null }`. Facts are kept only
-// when the sidecar is the study's own (`predictionId` equal, absent read as null on both sides): a stored result that is
-// not the study's (a cut-off import, a failed save) is never merged over, so the planner takes the bundle's instead. A
-// read that rejects is null for that film alone.
+// geometry), for the films with a model result (one whose last run failed included: final review FW-7) or committed
+// landmark edits, `{ [id]: facts|null|{ status: 'damaged' } }`.
+// Facts are kept only when the sidecar is the study's own (`predictionId` equal, absent read as null on both sides): a
+// stored result that is not the study's (a cut-off import, a failed save), like a missing one, is null, so the planner
+// takes the bundle's instead. (Final review FW-5) A read that was refused or rejects, or a sidecar that is not a stored
+// result, is `{ status: 'damaged' }` for that film alone, and the planner skips the film by name rather than replace a
+// result it could not read.
 async function readLocalFacts(locals, keys, localHashes) {
   const facts = {};
   for (const study of locals) {
     if (!importCandidate(study, keys, localHashes)) continue;
-    if (!hasModelResult(study) && study.qc?.manual_edits?.landmarks !== true) continue;
-    let read = null;
+    if (!hasStoredImage(study) && study.qc?.manual_edits?.landmarks !== true) continue;
+    let read;
     try {
       read = await predictionFacts(study.id);
     } catch (_error) {
-      read = null;
+      read = { status: 'damaged' };
     }
-    facts[study.id] = read && (read.predictionId ?? null) === (study.predictionId ?? null) ? read : null;
+    if (read?.status === 'ok' && read.facts) {
+      facts[study.id] = (read.facts.predictionId ?? null) === (study.predictionId ?? null) ? read.facts : null;
+    } else {
+      facts[study.id] = read?.status === 'missing' ? null : { status: 'damaged' };
+    }
   }
   return facts;
 }

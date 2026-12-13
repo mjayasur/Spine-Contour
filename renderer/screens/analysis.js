@@ -464,7 +464,8 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     if (!oldModel) {
       awaited = true;
       try {
-        oldModel = (await predictionFacts(studyId))?.geometry ?? null;
+        const read = await predictionFacts(studyId);
+        oldModel = read?.status === 'ok' ? read.facts?.geometry ?? null : null;
       } catch {
         oldModel = null;
       }

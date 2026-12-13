@@ -969,7 +969,8 @@ test('the base is the bundle\'s only when asked, else this library\'s, else the 
   };
   for (const [state, unticked, ticked, noSidecar] of [
     ['result', 'local', 'bundle', 'local'],
-    ['failed', 'bundle', 'bundle', 'none'],
+    // (Final review FW-7) A failed film keeps the earlier result it still holds, its own, when the bundle has none.
+    ['failed', 'bundle', 'bundle', 'local'],
     ['unsegmented', 'bundle', 'bundle', 'none'],
     ['handPlaced', 'bundle', 'bundle', 'none'],
   ]) {
@@ -1065,6 +1066,23 @@ test('the bundle comment comes in when the local film has none, else the newer w
   assert.equal(run({ recordComment: null, localComment: 'mine' }), 'unchanged', 'the bundle has none: the local one stays');
   assert.equal(run({ recordComment: '   ' }), 'unchanged', 'a blank comment is no comment');
   assert.equal(run({ recordComment: 'theirs', comments: false }), 'unchanged', 'Comments unticked: the local one stays');
+});
+
+test('this library\'s comment is read from its annotation file, not the study\'s display copy (final review FW-6)', () => {
+  const study = segmentedLocal('SP-1000', { labelComment: null, labelFile: 'film.label.json' });
+  const entry = entryFor('film', { hash: HASH_A, record: withHand(labelRecord(day(12)), { L2: handBody(940, 600, 900) }) });
+  for (const comments of [true, false]) {
+    const [item] = mergeOf(study, entry, {
+      localRecords: { 'SP-1000': localRecord(day(10), IMAGE_1, 'local note') }, localFacts: { 'SP-1000': factsOf(study) }, options: { comments },
+    }).merge;
+    assert.equal(item.comment, 'local note', `Comments ${comments ? 'ticked' : 'unticked'}`);
+    assert.equal(confirmedMerge(item, study).record.comment, 'local note', 'the rewritten file keeps it');
+  }
+  // With no annotation file read, the study's copy is the comment.
+  const [fallback] = mergeOf(segmentedLocal('SP-1000', { labelComment: 'study copy' }), entry, {
+    localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) },
+  }).merge;
+  assert.equal(fallback.comment, 'study copy');
 });
 
 test('a reviewed-only bundle film whose levels the new model moved lands in To Review with the import reason', () => {
@@ -1303,14 +1321,55 @@ test('a film whose stored result cannot be read takes the bundle\'s, else is ski
   assert.equal(run(entryFor('film', { hash: HASH_A, record: handRecord, prediction: true }), { 'SP-1000': null }).merge[0].base, 'bundle');
   assert.deepEqual(run(entryFor('film', { hash: HASH_A, record: handRecord })).skip,
     [{ fileName: 'film.png', reason: 'its saved segmentation is missing' }], 'a hand level the film shows and nothing to lay it over');
-  const [none] = run(entryFor('film', { hash: HASH_A, record: labelRecord(day(12), IMAGE_1, 'theirs') })).merge;
+  // (Final review FW-4) No hand level, but an annotation file would be written over no base: skipped, not rewritten
+  // with every level the film shows unplaced.
+  assert.deepEqual(run(entryFor('film', { hash: HASH_A, record: labelRecord(day(12), IMAGE_1, 'theirs') })).skip,
+    [{ fileName: 'film.png', reason: 'its saved segmentation is missing' }], 'a comment-only bundle file');
+  // With no file to write (neither side has one), nothing about its levels changes.
+  const [none] = run(entryFor('film', { hash: HASH_A, study: { labelComment: 'theirs' } })).merge;
   assert.equal(none.base, 'none', 'no hand level: nothing about its levels changes');
+  assert.equal(none.writeRecord, false);
+  assert.equal(none.comment, 'theirs');
   assert.equal(none.projected, null);
   assert.deepEqual(none.fast.geometry, study.geometry);
   assert.deepEqual(none.studyPatch, {});
   // A result from before v1.0.10 has no predictionId but has a sidecar, keyed by the study id.
   const old = local('SP-1000', { geometry: lumbarResult(), measurements: MEASURED, qc: MODEL_QC });
   assert.equal(run(entryFor('film', { hash: HASH_A, record: handRecord }), { 'SP-1000': factsOf(old) }, old).merge[0].base, 'local');
+});
+
+test('a film whose stored result could not be read is skipped by name, not given the bundle\'s (final review FW-5)', () => {
+  const study = segmentedLocal('SP-1000');
+  const handRecord = withHand(labelRecord(day(12)), { L2: handBody(940, 600, 900) });
+  const unread = { 'SP-1000': { status: 'damaged' } };
+  const run = (entry, options = {}) => mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: unread, options });
+  const withModel = entryFor('film', { hash: HASH_A, record: handRecord, prediction: true });
+  const skipped = run(withModel);
+  assert.deepEqual(skipped.skip, [{ fileName: 'film.png', reason: 'its saved segmentation could not be read' }]);
+  assert.deepEqual([skipped.merge, skipped.flag, skipped.actions], [[], [], []], 'nothing placed, the film\'s own result is not replaced');
+  assert.deepEqual(run(entryFor('film', { hash: HASH_A, record: labelRecord(day(12), IMAGE_1, 'theirs') })).skip,
+    [{ fileName: 'film.png', reason: 'its saved segmentation could not be read' }], 'no stored result in the bundle either');
+  assert.equal(run(withModel, { models: true }).merge[0].base, 'bundle', 'Model results from the bundle ticked: the bundle\'s, as asked');
+  // A film with no model result of its own never needed its stored result.
+  const fresh = mergeOf(local('SP-1000'), withModel, { localRecords: { 'SP-1000': MISSING }, localFacts: unread });
+  assert.equal(fresh.merge[0].base, 'bundle');
+  assert.equal(importMessage({ added: 0, merged: 0, skipped: skipped.skip }),
+    'Imported 0 studies, merged 0, skipped 1 (its saved segmentation could not be read: film.png)');
+});
+
+test('a film whose stored result is missing is not rewritten with nothing placed (final review FW-4)', () => {
+  // The finding's probe: the film shows a model result and has its own annotation file; its stored result is not read;
+  // the bundle's file holds only a comment and the bundle has no stored result.
+  const study = segmentedLocal('SP-1000', { labelFile: 'film.label.json' });
+  const entry = entryFor('film', { hash: HASH_A, record: labelRecord(day(12), IMAGE_1, 'theirs') });
+  const plan = mergeOf(study, entry, { localRecords: { 'SP-1000': localRecord(day(10)) }, localFacts: { 'SP-1000': null } });
+  assert.deepEqual(plan.skip, [{ fileName: 'film.png', reason: 'its saved segmentation is missing' }]);
+  assert.deepEqual([plan.merge, plan.flag, plan.actions], [[], [], []]);
+  // A film the bundle changes only by its flags still takes them: no file is rewritten for that.
+  const flagged = mergeOf(study, entryFor('film', { hash: HASH_A, record: labelRecord(day(12)), study: { flags: ['cement'] } }), {
+    localRecords: { 'SP-1000': localRecord(day(10)) }, localFacts: { 'SP-1000': null },
+  });
+  assert.deepEqual(flagged.flag.map(item => item.id), ['SP-1000']);
 });
 
 test('each base writes the study patch its table row gives', () => {
@@ -1352,7 +1411,29 @@ test('each base writes the study patch its table row gives', () => {
   assert.deepEqual(localItem.studyPatch, {});
 });
 
-test('a none base over a failed lumbar film with cervical bundle hand levels projects as cervical', () => {
+test('a failed lumbar film merges over the earlier result it still holds, and stays lumbar and failed (final review FW-7)', () => {
+  // A failed re-run leaves the film's earlier result in place; its stored result is still its own.
+  const study = local('SP-1000', {
+    region: 'auto', processingError: 'boom', processingErrorAt: day(3), predictionId: 'p-old', qc: MODEL_QC,
+    geometry: lumbarResult(), measurements: MEASURED,
+  });
+  const record = withHand(labelRecord(day(12)), { C3: handBody(900, 300), C4: handBody(900, 550), L2: handBody(940, 600, 900) });
+  const [item] = mergeOf(study, entryFor('film', { hash: HASH_A, record }), {
+    localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) },
+  }).merge;
+  assert.equal(item.base, 'local');
+  assert.equal(item.region, 'lumbar', 'the region its earlier result resolved, not the bundle\'s cervical levels');
+  assert.equal(item.projected.region, 'lumbar');
+  assert.deepEqual(Object.keys(item.projected.vertebrae).sort(), ['L1', 'L2', 'L3', 'L4', 'L5'], 'the earlier levels kept');
+  assert.deepEqual(item.projected.vertebrae.L2.superior, [[940, 600], [1140, 600]], 'the bundle\'s L2 over them');
+  assert.deepEqual(item.projected.femoral_circles, lumbarResult().femoral_circles);
+  assert.equal(item.carrier.predictionId, 'p-old');
+  assert.deepEqual(item.qcBase.models, MODEL_QC.models, 'still a model result, not placed by hand');
+  assert.deepEqual(item.studyPatch, {}, 'the failure mark stays as it is');
+  assert.equal(confirmedMerge(item, study).study.processingError, 'boom');
+});
+
+test('a failed film with no stored result of its own and none in the bundle is hand levels only', () => {
   const study = local('SP-1000', {
     region: 'auto', processingError: 'boom', processingErrorAt: day(3), predictionId: 'p-old', qc: MODEL_QC,
     geometry: lumbarResult(), measurements: MEASURED,
@@ -1363,7 +1444,7 @@ test('a none base over a failed lumbar film with cervical bundle hand levels pro
   assert.equal(item.region, 'cervical', 'an Auto film follows the levels it is given');
   assert.equal(item.projected.region, 'cervical');
   assert.deepEqual(Object.keys(item.projected.vertebrae).sort(), ['C3', 'C4', 'C5']);
-  assert.equal(item.carrier.geometry, null, 'the failed run\'s result is not carried');
+  assert.equal(item.carrier.geometry, null, 'a result whose stored result is not readable as its own is not carried');
   assert.equal(item.carrier.predictionId, null);
   assert.equal(item.qcBase.models, undefined, 'placed by hand: no models');
   assert.deepEqual(item.studyPatch, { processingError: null, processingErrorAt: null, predictionId: null });

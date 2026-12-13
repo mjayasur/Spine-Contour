@@ -5,7 +5,7 @@ const fsPromises = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, sidecarFacts, backupFile, settleBackup, settleLists } = require('./store-io.js');
+const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, predictionFactsStatus, backupFile, settleBackup, settleLists } = require('./store-io.js');
 const { isStudyId, isLabelFileName, exportBundle, readBundle, hashFiles, placeImport } = require('./bundle-io.js');
 const { scanFolder } = require('./scan-folder.js');
 const { postForm, normalizePerformance, normalizeProcessors } = require('./backend-client.cjs');
@@ -398,10 +398,14 @@ ipcMain.handle('read-label-record', async (_event, name) => {
   return result.status === 'ok' ? { status: 'ok', record: result.value } : { status: result.status };
 });
 
-// A stored result's id, image size and geometry, read without handing its images to the renderer. Never rejects:
-// a missing, unreadable or unparsable sidecar and an invalid id are all null.
+// A stored result's id, image size and geometry, read without handing its images to the renderer. (Final review FW-5)
+// Missing versus damaged, as read-label-record: `{ status: 'missing' | 'damaged' | 'ok', facts? }`. A read refused (a
+// locked file), a sidecar that is not JSON or holds no stored result, and an id predictionPath refuses are damaged.
+// Never rejects.
 ipcMain.handle('prediction-facts', async (_event, id) => {
-  try { return sidecarFacts(await readJsonOrNull(predictionPath(id))); } catch (_error) { return null; }
+  let file;
+  try { file = predictionPath(id); } catch (_error) { return { status: 'damaged' }; }
+  return predictionFactsStatus(await readJsonStatus(file));
 });
 
 // (P20) A film's own stored result copied aside before an import places the bundle's over it, then put back or dropped

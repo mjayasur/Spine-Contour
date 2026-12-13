@@ -17,7 +17,7 @@ import {
   recordProblem, handLevels, withHeadOrigins, mergeLevels, handShown, projectMerged, frameFits, reviewMoves, combineHand,
   mergeComment,
 } from './hand-merge.js';
-import { hasModelResult, isHandPlaced } from './predictions.js';
+import { hasModelResult, hasStoredImage, isHandPlaced } from './predictions.js';
 import { isReviewed } from './status.js';
 import { studyRegion, requestedRegion } from './cervical.js';
 import { projectionRegion } from './level-projection.js';
@@ -144,8 +144,9 @@ const BEING_EDITED = 'being edited';
 const RECORD_DAMAGED = 'annotation file damaged';
 const OUTSIDE_IMAGE = 'hand levels outside the image';
 const SEGMENTATION_MISSING = 'its saved segmentation is missing';
+const SEGMENTATION_UNREAD = 'its saved segmentation could not be read';
 const MALFORMED = 'malformed';
-const SKIP_REASONS = [ALREADY_IN_LIBRARY, BEING_EDITED, RECORD_DAMAGED, OUTSIDE_IMAGE, SEGMENTATION_MISSING, MALFORMED];
+const SKIP_REASONS = [ALREADY_IN_LIBRARY, BEING_EDITED, RECORD_DAMAGED, OUTSIDE_IMAGE, SEGMENTATION_MISSING, SEGMENTATION_UNREAD, MALFORMED];
 
 // (HW25, P22) Why a matched film takes none of the bundle's levels.
 const BUNDLE_OUTSIDE = 'outside the image';
@@ -371,18 +372,27 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
   const bundleRecord = isObject(entry.record) ? entry.record : null;
   const bundleUsable = bundleRecord !== null && recordProblem(bundleRecord) === null;
   const model = isObject(entry.model) ? entry.model : null;
-  const stored = facts?.geometry ?? null;
+  const stored = facts?.status === 'damaged' ? null : facts?.geometry ?? null;
 
   // Step 3's hand levels, each side's heads with the circle each hidden one hid (P13).
   const localHand = localRecord ? withHeadOrigins(handLevels(localRecord), localRecord, stored) : {};
   let bundleHand = options.levels && bundleUsable ? withHeadOrigins(handLevels(bundleRecord), bundleRecord, model?.geometry ?? null) : {};
   let refused = options.levels && bundleRecord !== null && !bundleUsable ? BUNDLE_DAMAGED : null;
 
-  // Step 2: the base (HW13, P16).
+  // Step 2: the base (HW13, P16). (Final review FW-7) A film whose last run failed still holds the earlier result that
+  // run left, and when the bundle has no stored result, that result is the base, as long as it is the film's own: the
+  // failure mark stays, and no measured result is thrown away.
+  const failedWithResult = Boolean(local.processingError) && hasStoredImage(local);
+  // (Final review FW-5) A film whose base would be its own stored result, which could not be read (the read refused, or
+  // not a stored result), is skipped by name: P16's fallback is for a stored result that is missing or not the study's
+  // own, never for one that is there and was not read. Model results from the bundle ticked never needed it.
+  const wantsOwn = !(options.models && model) && (hasModelResult(local) || (failedWithResult && !model));
+  if (facts?.status === 'damaged' && wantsOwn) return { skip: SEGMENTATION_UNREAD, refused };
   let base;
   if (options.models && model) base = 'bundle';
   else if (hasModelResult(local) && stored) base = 'local';
   else if (model) base = 'bundle';
+  else if (failedWithResult && stored) base = 'local';
   else {
     if (hasModelResult(local)) {
       const region = studyRegion(local);
@@ -484,8 +494,9 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
     reviewed: reviewedAt !== null, carried: local.qc?.review_moved,
   });
 
-  // Step 7: the comment and the flags.
-  const localComment = local.labelComment ?? null;
+  // Step 7: the comment and the flags. (Final review FW-6) This library's comment is its annotation file's when one was
+  // read (spec §3.3: the file is the comment's source, `labelComment` its display copy), else the study's copy.
+  const localComment = localRecord ? normalizeComment(localRecord.comment) : local.labelComment ?? null;
   const comment = options.comments
     ? mergeComment({ local: localComment, bundle: commentOf(study, bundleRecord), localSavedAt: localRecord?.saved_at, bundleSavedAt: bundleRecord?.saved_at })
     : localComment;
@@ -506,6 +517,9 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
   // Steps 7-8: what the rewritten annotation file says (HW23, P10, P17).
   const sides = Object.values(combined.from);
   const writeRecord = localRecord !== null || bundleUsable;
+  // (Final review FW-4) A film showing a model result with no base to lay its levels over is never given a file that
+  // says nothing is placed: when one would be written it is skipped, as it is when a hand level shows (P16).
+  if (base === 'none' && hasModelResult(local) && writeRecord) return { skip: SEGMENTATION_MISSING, refused };
   const contributed = base === 'bundle' || sides.includes('bundle') || (comment !== null && comment !== normalizeComment(localComment))
     || surviving.some(mark => mark.side === 'bundle');
   const recordFrom = localRecord === null ? (bundleUsable ? bundleRecord : null)
@@ -544,7 +558,8 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
  *   localHashes  `{ [id]: sha256|null }` the film digest of each local study the screen could read one for
  *   localRecords `{ [id]: { status: 'ok', record } | { status: 'missing' } | { status: 'damaged' } }` the label
  *                records of the local studies; a study with none read reads as missing
- *   localFacts   `{ [id]: prediction-facts|null }` the facts of a local film's stored result, its own (P16)
+ *   localFacts   `{ [id]: facts|null|{ status: 'damaged' } }` the facts of a local film's stored result, its own (P16);
+ *                null when it is missing or not the study's own; `{ status: 'damaged' }` when it could not be read
  *   unsaved      a Set of local ids with unsaved edits (HW12); absent reads as empty
  *   options      DEFAULT_IMPORT_OPTIONS, or some of its keys over it
  * Returns `{ add, merge, flag, skip, actions, conflicts, bundleLevelsRefused }`:

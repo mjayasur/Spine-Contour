@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, access, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { STORE_VERSION, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup, settleLists } from '../store-io.js';
+import { STORE_VERSION, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup, settleLists, predictionFactsStatus } from '../store-io.js';
 
 const dirs = [];
 
@@ -263,4 +263,22 @@ test('settleLists names each id once and never discards one it restores (final r
   assert.deepEqual(settleLists({ restore: 'SP-1', discard: null }), { restore: [], discard: [] }, 'anything not a list is empty');
   assert.deepEqual(settleLists(null), { restore: [], discard: [] });
   assert.deepEqual(settleLists(undefined), { restore: [], discard: [] });
+});
+
+test('predictionFactsStatus tells a missing sidecar from one that could not be read (final review FW-5)', async () => {
+  const dir = await tempDir('facts-');
+  const status = async (name) => predictionFactsStatus(await readJsonStatus(path.join(dir, name)));
+  assert.deepEqual(await status('none.json'), { status: 'missing' });
+  await writeFile(path.join(dir, 'bad.json'), '{', 'utf8');
+  assert.deepEqual(await status('bad.json'), { status: 'damaged' }, 'not JSON');
+  await mkdir(path.join(dir, 'dir.json'));
+  assert.deepEqual(await status('dir.json'), { status: 'damaged' }, 'a refused read (EISDIR)');
+  await writeFile(path.join(dir, 'bare.json'), '{"prediction_id":"p-1"}', 'utf8');
+  assert.deepEqual(await status('bare.json'), { status: 'damaged' }, 'no stored result in it');
+  const geometry = { region: 'lumbar' };
+  await writeFile(path.join(dir, 'ok.json'), JSON.stringify({ prediction_id: 'p-1', image_png: pngHeader(2, 3), geometry, measurements: { SS: 1 }, qc: {} }), 'utf8');
+  assert.deepEqual(await status('ok.json'), {
+    status: 'ok', facts: { predictionId: 'p-1', width: 2, height: 3, geometry, measurements: { SS: 1 }, qc: {} },
+  });
+  assert.deepEqual(predictionFactsStatus(null), { status: 'damaged' });
 });

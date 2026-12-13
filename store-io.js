@@ -71,6 +71,15 @@ function sidecarFacts(sidecar) {
   };
 }
 
+// (Final review FW-5) prediction-facts' answer from a readJsonStatus read of a sidecar, as read-label-record answers:
+// `{ status: 'missing' }` when there is no sidecar; `{ status: 'damaged' }` when the read was refused, the file is not
+// JSON, or it holds no stored result; else `{ status: 'ok', facts }`. A refused read is never taken for a missing one.
+function predictionFactsStatus(read) {
+  if (!read || read.status !== 'ok') return { status: read && read.status === 'missing' ? 'missing' : 'damaged' };
+  const facts = sidecarFacts(read.value);
+  return facts ? { status: 'ok', facts } : { status: 'damaged' };
+}
+
 // Copy a file aside: 'saved', 'none' when there is no file (any older backup of it is removed too), 'failed' otherwise.
 async function backupFile(src, backup) {
   try {
@@ -151,4 +160,4 @@ async function readStudyStore(storePath) {
 }
 
 module.exports = { STORE_VERSION, isValidStoreShape, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic,
-  readJsonStatus, pngSize, sidecarFacts, backupFile, settleBackup, settleLists };
+  readJsonStatus, pngSize, sidecarFacts, predictionFactsStatus, backupFile, settleBackup, settleLists };
