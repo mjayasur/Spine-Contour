@@ -952,10 +952,12 @@ changed in this library before it is imported back.
   on disk carries its old `prediction_id`, the study's `predictionId` is unchanged, no `.import-backup` is left, and the
   annotation file is the one written meanwhile.
 - `SP-9405`, a failed local run (d5): exported with its stored result and no annotation file; here its run failed
-  (Failed, no stored result). `1 to merge.`; the import is confirmed and, in the same tick, the film opened on the
-  Analysis screen, so it is mounted on its decoded original when the import's state change lands; `Imported 0 studies,
-  merged 1, skipped 0`, and the open viewer is handed the bundle's stored result in place (its prediction snapshot
-  recorded, the run card hidden, the 600 px stored image; final review FW-9). The row reads the bundle's
+  (Failed, no stored result). It is opened first, so its decoded original is the cached film; `1 to merge.`; the
+  import is confirmed and, in the same tick, the film opened again on the Analysis screen, which hands the viewer that
+  cached original at once and starts no load, so it is on the stage when the import's state change lands; `Imported 0
+  studies, merged 1, skipped 0`, and the open viewer is handed the bundle's stored result in place (its prediction
+  snapshot recorded, the run card hidden, the 600 px stored image; final review FW-9; without the fix the snapshot
+  stays absent and the check fails). The row reads the bundle's
   status, not Failed, the sidecar's `prediction_id` equals the study's `predictionId`, no `.import-backup`, and it
   opens on its film restored from that sidecar.
 - `SP-9406`, a merge with no base (d6): placed by hand and marked reviewed (every placed level `manual`), exported

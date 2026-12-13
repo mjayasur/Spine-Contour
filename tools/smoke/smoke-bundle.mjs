@@ -1354,19 +1354,28 @@ async function failedLocalCase() {
   const sidecarFile = path.join(PREDICTIONS, `${W}.json`);
   check('d5. here SP-9405\'s run failed: its row reads Failed and it has no stored result', (await text(`${row(W)} .badge`)) === 'Failed' && !fs.existsSync(sidecarFile), null);
 
+  // (Final review FW-9) First opened, so its decoded original is the cached film (the screen's single cache entry, kept
+  // while the Find tab is shown); then opened again in the same tick the import starts. The mount hands the viewer that
+  // cached original at once and starts no load, so the film is on the stage before the import's one state change gives
+  // it the bundle's stored result: the open viewer must be handed that result in place (its prediction snapshot
+  // recorded, its run card hidden), with no reopen.
+  await setStore(`{ screen: 'analysis', openId: ${js(W)} }`);
+  const original = await until(`(async () => {
+    const viewer = await import('./renderer/components/viewer.js');
+    return document.querySelector('.viewer-canvas-dynamic')?.width === 600 && !viewer.getPrediction(${js(W)});
+  })()`, 15000);
   const offered = await importFrom(bundle);
   check(`d5. importBundleFrom: the prompt reads "${promptText(bundle, { merge: 1 })}"`, offered.prompt === promptText(bundle, { merge: 1 }), offered);
-  // (Final review FW-9) The film is opened on the Analysis screen in the same tick the import starts, so it is mounted,
-  // showing its decoded original, when the import's one state change gives it the bundle's stored result: the open
-  // viewer is handed that result (its prediction snapshot recorded, the film's run card hidden) without a reopen.
   await clearToasts();
   const openDuring = await ev(`(async () => {
     const studies = await import('./renderer/screens/studies.js');
     const store = await import('./renderer/store.js');
+    const viewer = await import('./renderer/components/viewer.js');
     const pending = studies.confirmImport();
     store.setState({ screen: 'analysis', openId: ${js(W)} });
+    const onStage = document.querySelector('.viewer-canvas-dynamic')?.width === 600 && !viewer.getPrediction(${js(W)});
     await pending;
-    return store.getState().screen === 'analysis' && store.getState().openId === ${js(W)};
+    return { original: ${js(original)}, onStage, open: store.getState().screen === 'analysis' && store.getState().openId === ${js(W)} };
   })()`);
   await until('window.__bundle.toasts.length > 0', 30000);
   const toastsW = await toasts();
@@ -1379,8 +1388,8 @@ async function failedLocalCase() {
       && document.querySelector('.viewer-canvas-dynamic')?.width === 600
       && document.querySelector('.run-card')?.classList.contains('is-hidden') === true;
   })()`, 15000);
-  check('d5. (FW-9) opened on the Analysis screen while the import ran, the film is handed the bundle\'s stored result in place (its snapshot recorded, no reopen)',
-    openDuring === true && handed, { openDuring, handed });
+  check('d5. (FW-9) on the Analysis screen on its decoded original when the import\'s state change lands, the film is handed the bundle\'s stored result in place (its snapshot recorded, no reopen)',
+    openDuring?.original === true && openDuring.onStage === true && openDuring.open === true && handed, { openDuring, handed });
   await findTab();
   const after = await studyOf(W);
   const badgeAfter = await text(`${row(W)} .badge`);
