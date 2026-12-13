@@ -465,7 +465,8 @@ that way when the film had no record and its hide was committed but never saved 
   (its `model_corners` the new model's), each other level `segmented` with the new mask's outline, the comment and
   flags kept, and `saved_at` and `app_version` byte-identical. Only a record that exists is rewritten; a run creates
   none. A rewrite that fails, or a record that changed during the run, leaves the file as it was and says so (`The
-  annotation file was not updated: …`); the merged result stands. REVERT on a hand level then gives the new model's
+  annotation file could not be written.`, or `The annotation file was not updated: it changed during the run.`); the
+  merged result stands. REVERT on a hand level then gives the new model's
   position.
 - **A film that is skipped and named**, its previous result untouched: one with unsaved edits (see "Entering and
   leaving"); one whose record is damaged (it cannot be read, does not parse, or is not a record this app reads: `Could
@@ -480,11 +481,13 @@ that way when the film had no record and its hide was committed but never saved 
 With nothing ticked it reads `Re-segment selected`, disabled, titled `Tick the studies to re-segment`. Its click asks
 first, in the bar: `Counting hand-edited films…`, then `Re-segment 2 films with the current models? Your hand-edited
 levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn't edit.`, with a clause for the
-films that will be skipped, and **Re-segment** and **Cancel**. Changing the ticks withdraws the prompt. While it runs
+films that will be skipped, and **Re-segment** and **Cancel**. A film skipped with unsaved edits is counted there
+alone, not among the films whose hand-edited levels are kept. Changing the ticks withdraws the prompt. While it runs
 the bar shows the batch's count and Stop, and it ends with `Re-segmented 2 of 2 films. · 2 kept their review mark`, then
 `· N back in To Review`, `· N skipped with unsaved edits: …`, `· N not re-run: … (reason)`, today's clauses and `· 1
 annotation file not updated: …` (`2 annotation files`), each only when it applies. It is disabled, and refuses, while an
-import runs; an import is refused while it runs.
+import or an export runs, titled `Wait for the import to finish` or `Wait for the export to finish`; an import is
+refused while it runs.
 
 ## Window / level
 

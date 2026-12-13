@@ -952,18 +952,22 @@ changed in this library before it is imported back.
   on disk carries its old `prediction_id`, the study's `predictionId` is unchanged, no `.import-backup` is left, and the
   annotation file is the one written meanwhile.
 - `SP-9405`, a failed local run (d5): exported with its stored result and no annotation file; here its run failed
-  (Failed, no stored result). `1 to merge.`, `Imported 0 studies, merged 1, skipped 0`; the row reads the bundle's
+  (Failed, no stored result). `1 to merge.`; the import is confirmed and, in the same tick, the film opened on the
+  Analysis screen, so it is mounted on its decoded original when the import's state change lands; `Imported 0 studies,
+  merged 1, skipped 0`, and the open viewer is handed the bundle's stored result in place (its prediction snapshot
+  recorded, the run card hidden, the 600 px stored image; final review FW-9). The row reads the bundle's
   status, not Failed, the sidecar's `prediction_id` equals the study's `predictionId`, no `.import-backup`, and it
   opens on its film restored from that sidecar.
 - `SP-9406`, a merge with no base (d6): placed by hand and marked reviewed (every placed level `manual`), exported
   with no stored result; here a failed run over an older model result, opened on it (the viewer's prediction snapshot
-  recorded). `1 to merge.`, `Imported 0 studies, merged 1, skipped 0`; placed by hand again, reviewed, no failure, and
+  recorded), and then its stored result deleted from disk (a failed film that still holds its result merges over it,
+  final review FW-7, pinned in `test/bundle.test.js`). `1 to merge.`, `Imported 0 studies, merged 1, skipped 0`; placed by hand again, reviewed, no failure, and
   in edit mode RESET TO PREDICTION is disabled: the old snapshot was dropped.
 
 **Phase e** (9, P19): profile E fresh; `SP-9407` open on the Analysis screen. Idle, the toolbar's Re-run (`Re-run
 segmentation`) and Mark reviewed are enabled. With `setFlagsBusy('import')` called from the page: Re-run disabled and
-titled `Wait for the import to finish.`; Mark reviewed disabled with its note (`.analysis-review-note`) reading the
-same; Edit refused with that toast; both buttons clicked with their disabled flags lifted (Mark reviewed leaves the
+titled `Wait for the import to finish` (a title, no period: final review FW-11); Mark reviewed disabled with its note
+(`.analysis-review-note`) reading the same; Edit refused with that toast; both buttons clicked with their disabled flags lifted (Mark reviewed leaves the
 film unreviewed with no record, Re-run starts no run and toasts the sentence). `setFlagsBusy(null)` gives both back.
 
 **Known baseline** (2026-12-13, branch `claude/hand-work-reruns`, the five phases in order on fresh `%TEMP%` profiles as
@@ -989,8 +993,12 @@ button; A's L4 moved 5 px through the level editor's wiring and saved; both mark
 its zero-change record); with both ticked, `[data-find-key="resegment"]` reading `Re-segment 2 selected`, its prompt
 reading `Counting hand-edited films…` at once and then `Re-segment 2 films with the current models? Your hand-edited
 levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn't edit.`, Cancel giving the
-button back with the focus, B unticked withdrawing the prompt and the prompt back once it is ticked again; the
+button back with the focus, the button disabled and titled `Wait for the export to finish` while an export holds the
+flags lock and `Wait for the import to finish` while an import does (final review FW-10), B unticked withdrawing the
+prompt and the prompt back once it is ticked again; the
 re-segment run, during which Import bundle… is disabled and `importBundleFrom` refused (no prompt, no toast, no lock),
+and the row Delete of the film still queued refused with `Wait for the segmentation to finish before deleting this
+study.`, its stored result and annotation file left on disk (final review FW-8),
 A's hand L4 kept on the study and in its record (`saved_at` byte-identical, L4 `edited`), both films still reviewed and
 the toast `Re-segmented 2 of 2 films. · 2 kept their review mark`; A's editor stashed with an unsaved change (the
 toolbar's Re-run disabled, titled `Save or discard this film's edits before re-running`) and a Re-segment of A alone

@@ -85,6 +85,18 @@ Import refuses it: delete it, free some space or choose another folder, and expo
 
 ## Importing
 
+**Bringing hand edits into a library you re-segmented.** In short:
+
+1. If the bundle came as a `.zip`, unzip it into its own folder, and keep that folder where it is: the films added from
+   it are read from there (see "Keep the folder where it is").
+2. Import before you press **Save edits** or **Mark reviewed** on those films. A film with edits not yet saved is
+   skipped as `being edited`; a file saved first is the newer one, so where both sides edited a level this library's
+   wins; and a film marked first can lose its mark when the bundle's levels arrive.
+3. Leave **Model results from the bundle** unticked. Each film keeps this library's re-segmented result, with the
+   bundle's hand-edited levels laid over it.
+4. When it ends, read the toast's `not merged` and `without the bundle's levels` lists: those films did not take the
+   bundle's levels, each with its reason.
+
 On the **Studies** screen, in the drop area beside **Choose radiograph**, **Import bundle…** asks for a bundle folder
 (the one that holds `manifest.json`). The app reads it, works out what each film would do, and shows a prompt in the
 Find bar instead of the usual buttons (ruling P8):
@@ -168,13 +180,14 @@ keeps its own stored result. After the counts, when they apply:
   import`, `it could not be merged`, and `its own stored result could not be put back` (see "Limits" below).
 - `· 1 without the bundle's levels: e.dcm (outside the image)`: matched films that took none of the bundle's levels,
   because they fall outside the base image or because the bundle's annotation file is damaged (`its annotation file is
-  damaged`); five named and then `, …`. Such a film still takes the bundle's comment, mark and flags as the boxes say,
+  damaged`); every one is named, as the skips are. Such a film still takes the bundle's comment, mark and flags as the boxes say,
   and is named whatever it ended as, `already in the library` included (the nothing-to-import toast names it too).
 - `· 2 without film (x.dcm, y.dcm)`: those studies came in without a film (see below).
 - `· 1 not added because the library changed (z.dcm); import the bundle again`: a film was added by another route while
   the import ran and took the id the plan had set aside for this one (S28). Nothing is lost; import the bundle again.
-- `· the label record could not be updated for 1 film`: that film's flags are in the library but its label record could
-  not be rewritten to match (see "Flags"). It is corrected the next time that film's flags change or its record is saved.
+- `· the annotation file could not be updated for 1 film`: that film's flags are in the library but its annotation
+  file could not be rewritten to match (see "Flags"). It is corrected the next time that film's flags change or its
+  record is saved.
 - `· stopped at q.dcm: <reason> Import the bundle again to continue.`: a file could not be written into this
   computer's data folder (the disk was full, a file was held open by another program). The films placed before it are
   added or merged; a merged film whose files came after it is named under `not merged` (`its files could not be
