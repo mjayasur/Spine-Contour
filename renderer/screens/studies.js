@@ -41,7 +41,7 @@ import {
   nothingToImportMessage, DEFAULT_IMPORT_OPTIONS,
 } from '../data/bundle.js';
 import {
-  CHANGED_DURING_IMPORT, stillPlanned, actionsToPlace, settleRequest, measureMerges, writeMerges,
+  CHANGED_DURING_IMPORT, stillPlanned, actionsToPlace, settleRequest, lostAdds, measureMerges, writeMerges,
 } from '../data/import-merge.js';
 import { hasModelResult } from '../data/predictions.js';
 import { appVersion } from '../data/label-record.js';
@@ -1358,17 +1358,20 @@ const PROGRESS_PAINT_MS = 200;
 //    failed is named and goes no further: the bundle's result is never placed over a result that cannot be put back.
 // 4. The files are placed (actionsToPlace: the adds' actions and those of the merges still in). A merge whose sent
 //    action was not placed is named and goes no further; a merge that had no action (most local-base ones) goes on.
-//    Ruling S28 (a): a placed add whose planned id the library took meanwhile (a Workspace load on another screen) is
-//    not applied, so no two studies share an id, and the toast names it. Its placed files stay on disk as orphans that a
-//    re-import replaces: the add is planned again under a new id and the same record name, and its calibration
-//    reference is saved again. Until then the sidecar under the taken id is never read for the film-only study holding
-//    that id (predictionMatchesStudy needs a result), and that study's own run overwrites it. Ruling S38: an add whose
-//    bundle files were gone or damaged by then is skipped whole and counted under skipped as malformed.
+//    Ruling S38: an add whose bundle files were gone or damaged by then is skipped whole and counted under skipped as
+//    malformed.
 // 5. Each merge still in has its annotation file written (writeMerges, with the stored result's image facts).
 // 6. ONE synchronous block: the patches whose film is still as planned are applied (one that changed is named); each
 //    applied film's editor goes, and its prediction snapshot and cached film go (a bundle or no base) or its measured
 //    geometry is replaced (a local base); then ONE setState patches the library as it is now (a subject typed
-//    meanwhile is kept), so the store never names a file that is not on disk.
+//    meanwhile is kept), so the store never names a file that is not on disk. Ruling S28 (a), checked in this block
+//    against the store as it is just before the state change (Task 10 fix I10-1; workspace.js takes ids with no
+//    import guard, so a Workspace load during step 5's awaits can take one): a placed add whose planned id the library
+//    took meanwhile (lostAdds) is not applied, so no two studies share an id, and the toast names it. Its placed files
+//    stay on disk as orphans that a re-import replaces: the add is planned again under a new id and the same record
+//    name, and its calibration reference is saved again. Until then the sidecar under the taken id is never read for
+//    the film-only study holding that id (predictionMatchesStudy needs a result), and that study's own run overwrites
+//    it.
 // 7. The backups are settled once: the bundle-base films placed but not applied get their own stored result back (or
 //    the placed one removed when they had none); every other copy is dropped. A film whose result could not be put
 //    back is named.
@@ -1376,8 +1379,9 @@ const PROGRESS_PAINT_MS = 200;
 // 9. The closing toast.
 // Steps 4-8 run inside a try that never rethrows: on a throw the backups are settled once (unless step 7 already
 // started), with nothing counted applied before the state change, then a fixed sentence is toasted and step 9 is not
-// reached. The finally removes the listener and releases the locks. A rejection before step 4 (persistence off, an
-// invalid request) places nothing and is toasted as is.
+// reached. The finally removes the listener and releases the locks. Persistence off refuses the import before step 1
+// (barBlocked), and a backup request that rejects counts every bundle-base film's copy as failed (step 3); any other
+// throw before step 4 places nothing and is toasted with its own message.
 export async function confirmImport() {
   const live = getState();
   if (!pendingImport || exporting || barBlocked(live)) return; // barBlocked holds `importing` (S25)
@@ -1451,8 +1455,9 @@ export async function confirmImport() {
       const actions = actionsToPlace(plan, kept, backups);
       result = actions.length === 0 ? { placed: [] } : await importBundle({ dir, actions });
       placedIds = Array.isArray(result?.placed) ? [...result.placed] : [];
-      const taken = new Set(getState().studies.map((study) => study.id));
-      lost = plan.add.filter((item) => placedIds.includes(item.id) && taken.has(item.id));
+      // Ruling S28 (a), a first time: an add whose id was taken by now stays lost, even if that study is gone again by
+      // step 6 (its delete took the files placed under the id). Step 6 checks again against the store as it is then.
+      lost = lostAdds(plan, placedIds, getState().studies);
       placedIds = placedIds.filter((id) => !lost.some((item) => item.id === id));
       const placed = new Set(placedIds);
       const sent = new Set(actions.map((action) => action.id));
@@ -1490,7 +1495,15 @@ export async function confirmImport() {
           releaseStudy(item.id);
         }
       }
-      setState({ studies: applyImport(getState().studies, plan, placedIds, applied) });
+      // Ruling S28 (a), against the store the state change patches (Task 10 fix I10-1): a Workspace load during the
+      // write pass's awaits may have taken a placed add's planned id. That add is not applied, and the toast names it.
+      const library = getState().studies;
+      const takenLate = lostAdds(plan, placedIds, library);
+      if (takenLate.length > 0) {
+        lost = [...lost, ...takenLate];
+        placedIds = placedIds.filter((id) => !takenLate.some((item) => item.id === id));
+      }
+      setState({ studies: applyImport(library, plan, placedIds, applied) });
       stateApplied = true;
 
       // Step 7: the backups settle once. A restore whose backup is gone deletes the sidecar, so never twice.
@@ -1509,8 +1522,11 @@ export async function confirmImport() {
       // Step 8: every film the import touched has its label record's flags brought in line with its study: a merged
       // record was written with the live flags, an add's is the sender's. This is syncRecordFlags, not setStudyFlags,
       // which refuses while the import lock is held, and not syncFlagsAndReport, whose own toast the closing toast below
-      // would replace at once (ruling 14): the count of records that failed goes into the import's own message.
-      added = plan.add.filter((item) => placed.has(item.id));
+      // would replace at once (ruling 14): the count of records that failed goes into the import's own message. The
+      // adds are those applied, from placedIds as the state change took it: never a lost add, whose id is another
+      // study's.
+      const appliedAdds = new Set(placedIds);
+      added = plan.add.filter((item) => appliedAdds.has(item.id));
       synced = await syncRecordFlags([...applied.keys(), ...added.map((item) => item.id), ...plan.flag.map((item) => item.id)]);
     } catch (_error) {
       if (!settled) {

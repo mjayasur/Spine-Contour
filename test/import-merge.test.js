@@ -1,13 +1,13 @@
 /**
  * The import confirm's passes (plan 2026-12-12 Task 10; design §4.8, P7, P10, P17, P19, P20; rulings I9-B1, I9-B2):
- * stillPlanned, mergedQc, actionsToPlace, restoreIds, settleRequest, measureMerges and writeMerges in
+ * stillPlanned, mergedQc, actionsToPlace, restoreIds, settleRequest, lostAdds, measureMerges and writeMerges in
  * renderer/data/import-merge.js, over fake dependencies. No DOM, no store, no I/O: every merge item below is built by
  * hand in the shape planImport (renderer/data/bundle.js) gives one, and every dependency is a recording fake.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  stillPlanned, mergedQc, actionsToPlace, restoreIds, settleRequest, measureMerges, writeMerges,
+  stillPlanned, mergedQc, actionsToPlace, restoreIds, settleRequest, lostAdds, measureMerges, writeMerges,
 } from '../renderer/data/import-merge.js';
 import { mergeLevels } from '../renderer/data/hand-merge.js';
 import { measureRequest } from '../renderer/data/measure-request.js';
@@ -188,6 +188,30 @@ test('settleRequest restores and discards disjoint lists with no id twice', () =
   assert.deepEqual(request.discard, [a.id, d.id], 'every other saved backup: the applied film and the one never placed');
   assert.equal(new Set([...request.restore, ...request.discard]).size, request.restore.length + request.discard.length);
   assert.deepEqual(settleRequest(items, [], new Map(), {}), { restore: [], discard: [] });
+});
+
+// ---------- lostAdds (ruling S28 (a); Task 10 fix I10-1) ----------
+
+test('lostAdds names a placed add whose planned id the library took meanwhile, and keeps one whose id is still free', () => {
+  const taken = { id: 'SP-1100', labelFile: null, entry: { dir: 'a', study: { fileName: 'a.png' } } };
+  const free = { id: 'SP-1101', labelFile: null, entry: { dir: 'b', study: { fileName: 'b.png' } } };
+  const unplaced = { id: 'SP-1102', labelFile: null, entry: { dir: 'c', study: { fileName: 'c.png' } } };
+  const merged = mergeItem(study('SP-1050'));
+  const plan = { add: [taken, free, unplaced], merge: [merged], flag: [], skip: [] };
+  // A Workspace load during the write pass took SP-1100 (and SP-1102, which was never placed); the merge's own film is there.
+  const studies = [study('SP-1050'), study('SP-1100'), study('SP-1102')];
+  const placedIds = [merged.id, taken.id, free.id];
+  const lost = lostAdds(plan, placedIds, studies);
+  assert.deepEqual(lost, [taken], 'the add itself, as the plan holds it');
+  assert.deepEqual(placedIds, [merged.id, taken.id, free.id], 'never mutates');
+});
+
+test('lostAdds never names a merge, whose film is always in the library', () => {
+  const merges = ['SP-1110', 'SP-1111'].map(id => mergeItem(study(id)));
+  const plan = { add: [], merge: merges, flag: [], skip: [] };
+  assert.deepEqual(lostAdds(plan, merges.map(item => item.id), merges.map(item => item.planned)), []);
+  assert.deepEqual(lostAdds(plan, [], []), []);
+  assert.deepEqual(lostAdds({ add: [{ id: 'SP-1112' }], merge: [] }, ['SP-1112'], []), [], 'a free id is kept');
 });
 
 // ---------- measureMerges (P7) ----------

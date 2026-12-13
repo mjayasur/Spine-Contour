@@ -104,6 +104,20 @@ export function settleRequest(items, placedIds, applied, backups) {
 }
 
 /**
+ * (Ruling S28 (a); Task 10 fix I10-1) The adds the library can no longer take: each of `plan.add` whose files were placed
+ * (`placedIds`) and whose planned id a study in `studies` now holds (a Workspace load on another screen took it while the
+ * import ran). Such an add is not applied, so no two studies share an id; its placed files stay on disk as orphans that
+ * a re-import replaces. A merge is never named: its film is the library's own. confirmImport calls this inside the one
+ * synchronous block that ends in the state change, against the store as it is then. Never mutates its arguments.
+ * @returns {object[]} the add items, as the plan holds them, in the plan's order
+ */
+export function lostAdds(plan, placedIds, studies) {
+  const placed = new Set(placedIds ?? []);
+  const taken = new Set((studies ?? []).map((study) => study?.id));
+  return (plan?.add ?? []).filter((item) => placed.has(item.id) && taken.has(item.id));
+}
+
+/**
  * (P7) The measure pass: each item in order, one at a time.
  * - An item that is no longer as planned (stillPlanned, `held(state, id)` its editor test) fails at once,
  *   `changed during the import`.
