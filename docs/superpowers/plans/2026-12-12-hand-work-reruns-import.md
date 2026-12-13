@@ -1,0 +1,1765 @@
+# Hand work survives re-runs and imports — implementation plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A level the person moved, placed or hid keeps its place through every re-run, bulk re-segment and bundle
+import. Every other level takes the current model's result, and the review mark survives only when untouched levels
+did not move.
+
+**Architecture:** One pure module, `renderer/data/hand-merge.js`, reads the hand levels from an annotation file,
+merges them over a model result, projects and tests the result, and builds the rewritten file. The run core
+(`segmentStudy`) and the import planner (`renderer/data/bundle.js`) both call it. Two new main-process reads tell a
+missing annotation file from a damaged one and give a stored result's image size without decoding it. Annotation-file
+rewrites take the existing write latch in `renderer/level-editor.js` with a new kind. The Find tab gains a Re-segment
+button. Its batch runs the same run core. The import prompt gains its option boxes.
+
+**Tech Stack:** Electron, vanilla ES modules (no bundler, no runtime dependencies), `node --test` unit tests, CDP smoke
+suites in `tools/smoke/`. The Python backend is unchanged.
+
+**Spec:** `docs/superpowers/specs/2026-12-12-hand-work-reruns-import-design.md` ("the design"; rulings HW1–HW26).
+Read §2 and §4 before any task; every task's requirements include them.
+
+## Global Constraints
+
+- Work only in the worktree `.claude/worktrees/hand-work-reruns`, branch `claude/hand-work-reruns`, off `origin/main`
+  @ `34b2ffa` (v1.9.1). Never touch the main checkout: it holds unrelated uncommitted work.
+- `dependencies` stays empty and `devDependencies` stays exactly `electron` and `electron-builder`. Use vanilla ES
+  modules. `renderer/` code never imports a `node:` specifier.
+- Never mutate the store's geometry in place: every change works on new objects.
+- Absent values render `—` (U+2014). Never display a fabricated measurement.
+- The label record schema does not change: no new fields and no version bump. The study store schema does not change
+  either; its one addition is the free-form qc key `review_moved` (HW11), which the validator already keeps whole
+  (`renderer/data/persistence.js:281`).
+- The backend does not change.
+- Today's Segment button, `planBatch`, `newBatch`'s shape and every pinned Segment text stay byte-identical
+  (`test/batch.test.js`, `tools/smoke/smoke-studies.mjs` sections 10–14).
+- Every new await in the run core is followed by the revision and `addedAt` checks. Every early return after
+  `running` is set clears it (`analysis.js:294-296`, `:420-434`).
+- PB4 at import: ONE state change, after the files are written.
+- Every annotation-file write takes the record-write latch (`level-editor.js:332-344`).
+- A pinned text changes only on purpose, with a ruling in this plan or its Ledger.
+- Unit tests: `node --test test/*.test.js` (the glob; the directory form fails on Node 24). Each new test file uses
+  its own id range: `test/hand-work-run.test.js` SP-9150..SP-9199, `tools/smoke/smoke-resegment.mjs` SP-9350..SP-9359.
+- Testing uses synthetic films, checked through DOM, store and file reads. Never take or send a screenshot of a real
+  radiograph.
+- Conventional commit prefixes (`feat:`, `fix:`, `test:`, `docs:`, `chore:`), one commit per task, each ending with
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Nothing is pushed, no PR is opened and nothing is released until the owner says so (HW26: one release, after one
+  owner test).
+
+## Review Focus
+
+1. **A film opened for editing while a Re-segment batch is queued.** The person opens a queued film and moves a level
+   without saving. That film's turn must skip it by name ("skipped with unsaved edits"), never re-run it and drop the
+   edit. Pinned in Task 6 (`a film with a stashed editor is skipped as unsaved before running is set`) and Task 7
+   (`the re-segment driver folds unsaved turns and names them`).
+2. **The backend lists the femoral circles in the other order on the new run.** The study, the stored result and the
+   annotation file must still agree slot by slot, or the editor reads both heads as edited and the next Save edits
+   freezes them as hand work. A hand-edited head stays where the person put it, whatever its number. Pinned in Task 2
+   (`non-hand heads follow the base's slot order` and `a hand head takes the slot of its model counterpart`), Task 3
+   (`a head swap is not a move`) and Task 6 (`after a swapped re-run the editor reads both heads as segmented`).
+3. **Annotation files written by older app versions.** They may have no `schema` key (the smoke suites seed such
+   files) or no `femoral_heads`, and a C7 entry may have no `centroid` key. These must read as records, not as
+   damaged. Pinned in Task 2 (`recordProblem accepts records older versions wrote`).
+4. **Cervical and full-spine films, whose C7 has a centroid part.** The study never stores C7's centroid as a part
+   (`levelsFromGeometry` gives `centroid: null`), but an annotation file keeps a placed one. An unchanged cervical
+   film must keep its mark, and a film with a saved, placed C7 centroid must never read as unsaved. Pinned in Task 1
+   (`pointsWithin treats a null part like a missing one`), Task 3 (`an unchanged cervical film has no moves` and
+   `a saved C7 with a placed centroid is not unsaved`) and Task 6 (`a cervical re-run keeps an unmoved mark`).
+5. **An import that fails part-way for one film**: its measuring call fails (backend gone), or its annotation file
+   cannot be written after the bundle's stored result was placed. That film must be named and left as it was, its
+   own stored result included (a calibration reference HW14 placed stays, P20). Pinned in Task 10 (`a failed measure names the film and places nothing for it`,
+   `restoreIds puts back only the films whose patch is not applied`) and Task 11
+   (`a bundle-base film whose record is not written gets its own stored result back`).
+
+## Rulings made while planning
+
+These fill gaps the design left or correct a slip in it. Each one is used by the task named. The owner reviews them
+with the plan.
+
+- **P1 (Tasks 4, 9).** "The bundle's model result" (HW13) is the bundle's stored result, its sidecar. `readBundle`
+  now passes it through as `entry.model`. The bundle study's own geometry stays what the bundle's reviewer saw: it is
+  the baseline for the bundle-side mark test (HW10). The design's §4.8 says the base "is the bundle study's
+  geometry". That geometry already holds the bundle's hand levels, so the rewritten record would derive them as
+  `segmented`: they would stop being hand work.
+- **P2 (Tasks 4, 9).** A stored result's image size comes from its sidecar's PNG header: `prediction-facts` for a
+  local film, `entry.model` for a bundle film. So the import's frame guard (HW25) and its unsaved check (§4.6) run at
+  plan time without decoding a single image.
+- **P3 (Task 9).** At import, a film whose LOCAL hand levels fail the frame guard against the base is skipped and
+  named `hand levels outside the image`, as a re-run refuses one. HW25 names only the bundle side's refusal.
+- **P4 (Task 2).** An annotation file with an `edited` or `manual` level that holds no usable geometry is damaged
+  (HW19). Hand work is never dropped silently.
+- **P5 (Task 3).** HW11's reason is set whenever a mark is lost, on both paths, even when the film has hand levels in
+  its region. §4.3 limited it to films without, but the line names the moved codes and the manual-edits line does
+  not. The line also shows in the Measurements panel (`measurementWarnings`), not only in the status breakdown.
+- **P6 (Tasks 6, 7).** The run core's new skip outcomes are `{ skipped: true, unsaved: true }` and
+  `{ skipped: true, reason }`. `advance` folds them, and `kept`/`review`/`recordWarning`, into lists and counts it
+  adds to the batch only when they occur, so `newBatch`'s pinned shape holds. Today's Segment message gains the
+  matching clauses only when they occur.
+- **P7 (Task 10).** The import's confirm measures first (geometry only, nothing on disk changes), then places files,
+  then writes annotation files, then makes the one state change. A failed measure therefore leaves no placed sidecar
+  behind. The design placed files first.
+- **P8 (Task 9).** The import prompt's exact text is given in Task 9. "(N conflicts)" shows only when N > 0: §3 says
+  so ("appear when nonzero"), although its sample shows "(0 conflicts)". The folder name is printed whole, as today.
+  The keep-the-folder sentence (S16, B5) is kept only when there are films to add.
+- **P9 (Task 9).** The import's skip reason for unsaved edits keeps today's words, `being edited`. The new reasons are
+  `annotation file damaged` and `hand levels outside the image`.
+- **P10 (Task 10).** A merge film with no model result on either side (hand levels only) takes its record's image
+  facts from the contributing record and writes no outlines.
+- **P11 (Task 6).** The toolbar Re-run is disabled for a film with a stashed editor (HW12). The run card's own buttons
+  are unchanged: the run core refuses such a film with a toast.
+- **P12 (Task 6).** HW22's interactive toast appears only when hand levels were kept or the film was reviewed. A first
+  segmentation stays silent, as today.
+- **P13 (Task 9).** A head's number can change across a run (P23), so heads from the two sides pair by femur, never by
+  id.
+  - Shown hand heads pair by nearest centre when the centres lie within the larger of the two radii.
+  - A head hidden by hand has no centre. Its femur is the base circle that the hiding side's own study
+    (`local.geometry`, or `entry.study.geometry`) shows no circle near (within the larger radius). It is unknown when
+    the base has no circle, or when that study shows a circle near every base circle, or near none.
+  - A hidden head pairs with an unpaired hidden head on the other side, whatever its id, when both find the same femur
+    or either is unknown. Two hidden heads that find different femurs are a conflict; the choice keeps one.
+  - A hidden head pairs with the other side's unpaired shown hand head when the hiding side's own study shows no
+    circle within the larger radius of that head's centre.
+  - Paired heads that differ (visibility or circle) are a conflict. A paired head takes the local id.
+  - Unpaired hand heads come in, each taking a free id, local heads first. When more than two would come in, the side
+    the conflict choice prefers keeps its heads (local under `newer` on a tie), and each dropped head counts as a
+    conflict.
+- **P14 (Task 9).** A local annotation file that cannot be read at the moment (S42's locked file) is damaged
+  (HW19 lists "the read is refused"). It is skipped as `annotation file damaged`, where today it is skipped as
+  `already in the library`.
+- **P15 (Task 9).** "Newer", for the conflict and comment rules, means the later `saved_at` that parses. A tie, or a
+  time that does not parse, keeps the local side.
+
+Added after the plan review (2026-12-12; the review's findings are summarised in the Ledger):
+
+- **P16 (Tasks 9, 10).** When this library's result is the base, the merge base is the film's stored model result,
+  its sidecar (`localFacts[id].geometry`, read with `prediction-facts`). It is never the study geometry: that
+  already shows the film's own hand levels, so the rewritten file would call them `segmented` and the next re-run
+  would replace them. This is P1's slip on the local side (design §4.8 says "the local study geometry"). The study
+  geometry stays the merge's `previous` and the local mark's baseline. A film with a model result whose sidecar cannot
+  be read takes the bundle's result when the bundle has one. Otherwise, when either side has a hand level the film
+  shows, it is skipped and named `its saved segmentation is missing`; with none, nothing about its levels changes.
+- **P17 (Tasks 5, 9, 10).** A newly created annotation file takes `saved_at` and `app_version` from the bundle's
+  record, whatever else the bundle brought: both keys are required by the schema, and every later rewrite checks
+  `saved_at`. `replaceLabelRecord` states what it expects instead of overloading a null date: the study's current
+  `labelFile` (compared as `?? null`) and `expect: 'missing' | 'present'`. A study's `labelFile` changes only when a
+  file was written.
+- **P18 (Task 9).** What a merge writes besides geometry, measurements and qc depends on its base, and is listed in
+  Task 9 step 2. A bundle base carries the bundle's `predictionId`, region, anterior side, thumbnail and (when named)
+  view and clears a failure mark, so the study matches the stored result placed for it. A hand-only merge (no base)
+  clears a failure mark and drops `qc.models`, so it reads as placed by hand.
+- **P19 (Tasks 6, 10).** The import's confirm now takes minutes (one measuring call and one decode per merged film).
+  While it runs (`flagsBusy === 'import'`), the Analysis screen refuses Re-run, the run card's buttons, RUN WITH MARKS,
+  Edit, Save edits, Mark reviewed and the region and orientation selects, each with `Wait for the import to finish.`
+  As a backstop, the import re-checks each merge film just before its annotation file is written and again at its one
+  state change, and names any that changed as `changed during the import`.
+- **P20 (Tasks 4, 10).** A merge with the bundle's result as base copies the bundle's stored result over the film's before
+  the annotation file is written. The film's own stored result is first copied aside on disk by the main process
+  (never held in the renderer: with `Model results from the bundle` ticked that would be hundreds of images). When the
+  film's patch is then not applied (its record write failed, or the last check dropped it), its own stored result is
+  put back, or the placed one removed when it had none, so the study and its stored result still match. A merge that
+  writes no record (no usable record on either side) is applied with the bundle's result; it is not put back.
+  Two limits are documented rather than built (`docs/bundles.md`, Task 11): a film left `not merged` keeps the
+  bundle's calibration reference when HW14 placed one (as today's stopped update does, S38); an import cut off by a
+  crash between placement and its state change leaves those films FILM UNAVAILABLE until the bundle is imported
+  again, which repairs them because a stored result that is not the study's own is never merged over (Task 10).
+- **P21 (Tasks 9, 10, 11).** The design's labels use "my" for two different things: "My hand-edited levels" means the
+  bundle's levels, while "keep mine" means this library's. The labels are pinned instead (Task 10): the box reads
+  `Hand-edited levels from the bundle`, and the choice reads `keep the newer`, `keep this library's`,
+  `keep the bundle's`. The option value `'mine'` becomes `'library'`.
+- **P22 (Task 9).** A bundle annotation file with a problem (`recordProblem`) brings none of its levels, as one whose
+  levels fall outside the image (HW25) does. Both are named in one toast clause with the reason.
+- **P23 (Task 2).** Femoral heads are assigned in this order: hand heads claim their model counterparts first, then the
+  heads that are not hand work take the leftover circles, the ones nearest their previous positions when there are
+  more circles than heads. Previous positions are never read by slot (design §10 trap 5). The slot numbers then
+  follow the model's own order, so the study, the stored result and the annotation file agree slot by slot: the level
+  editor reads the model's heads by slot. A hand head's number (Head 1 or Head 2) can change across a run; its
+  position never does.
+- **P24 (Task 12).** The owner check carries the counts a read-only run of the NEW planner gives on a copy of
+  the library, not the released planner's 384 / 94. Record-less films whose local run failed take the bundle's result
+  (HW13) and become merges, so the real numbers can differ.
+
+## File structure
+
+| File | Responsibility |
+|---|---|
+| `renderer/data/measure-request.js` (new) | The `/measure` request for a geometry and calibration, and the lumbar region fix on its answer. Shared by the queue, the run core and the import |
+| `renderer/data/hand-merge.js` (new) | Pure: what hand work is, reading it from a record, the merge, the projection with anchors, the frame guard, the review test, the unsaved rule (`hasUnsavedEdits`), combining two sides, the rewritten record |
+| `renderer/data/import-merge.js` (new) | The import confirm's measure and write passes over injected dependencies (no DOM), like `createBatchDriver`; `stillPlanned`, `mergedQc` |
+| `renderer/data/levels.js` | `pointsWithin` (the Euclidean point test) |
+| `renderer/data/predictions.js` | `hasModelResult` |
+| `renderer/data/status.js` | The HW11 qc key, its reason line and `reviewPatch`; `reviewBlockedReason` refuses during an import (P19) |
+| `renderer/components/measurements.js` | Shows the HW11 line in the Measurements panel |
+| `renderer/viewer/measure-queue.js` | Uses the shared request helper; behaviour unchanged |
+| `store-io.js`, `main.js`, `preload.js`, `renderer/api.js` | `read-label-record` (missing / damaged / ok) and `prediction-facts` (sidecar id, image size, geometry) |
+| `bundle-io.js` | `readBundle` entries carry `model` (the bundle sidecar's facts) |
+| `renderer/level-editor.js` | `labelWritesIdle`, `replaceLabelRecord` (latch kind `'rewrite'`), `editorHoldsEdits`; Edit and Save edits refuse during an import (P19) |
+| `renderer/screens/analysis.js` | `imageFacts`, `storedImageFacts`, the run core's new steps, Mark reviewed clears the HW11 line, the import lock on runs, marks and region changes (P19) |
+| `renderer/components/viewer.js` | The toolbar Re-run is disabled for a stashed editor and during an import |
+| `renderer/data/batch.js`, `renderer/batch.js` | Re-segment planner, batch mode, texts; `startResegment` |
+| `renderer/data/bundle.js` | The merge planner, options, prompt text, `applyImport`, `importMessage` |
+| `renderer/screens/studies.js` | The Re-segment button and confirm; the import prompt's boxes, re-planning, progress, confirm |
+| `tools/smoke/smoke-resegment.mjs` (new), `smoke-bundle.mjs`, `smoke-persist.mjs`, `tools/smoke/README.md` | Smoke coverage |
+| `docs/bundles.md`, `docs/level-editor.md`, `CLAUDE.md` | Rewritten rules and the stale lines (design §10, trap 14) |
+
+---
+
+### Task 1: Shared pure pieces — the measure request, the 2 px point test, a model result
+
+**Files:**
+- Create: `renderer/data/measure-request.js`, `test/measure-request.test.js`
+- Modify: `renderer/viewer/measure-queue.js`, `renderer/data/levels.js`, `renderer/data/predictions.js`
+- Test: `test/levels.test.js`, `test/predictions.test.js` (create it if it does not exist), `test/measure-queue.test.js` (must still pass unchanged)
+
+**Interfaces:**
+- Produces:
+  - `measureRequest(geometry, calibration) -> object`. It returns `cervicalMeasureGeometry(geometry, calibration)`
+    when `geometry.region === 'cervical'`, `globalSvaMeasureGeometry(geometry, calibration)` when it is
+    `'full_spine'`, and otherwise `{ vertebrae, s1_superior, femoral_circles, t1_superior: ?? null, t4_centroid: ?? null }`.
+    This is exactly today's expression at `measure-queue.js:54-62`.
+  - `measuredGeometry(requestRegion, result) -> geometry`. It returns `result.geometry` with `region: 'lumbar'` added
+    when `requestRegion === 'lumbar'` and the answer has no region (`measure-queue.js:66-68`), as a new object. It
+    never mutates `result`.
+  - `pointsWithin(code, a, b, tolerance = 2) -> boolean` in `levels.js`. It walks the private `pointsOf(code)`
+    accessors. Null and undefined are the same thing everywhere (`== null`): `levelsFromGeometry` gives every C7
+    `centroid: null` and an absent C2 part null, while optional-chained endplate parts give undefined. Two absent
+    levels are within; one absent is not. For each accessor: absent on both sides is within; absent on one side only is
+    not (a part present on one side only); two points are within when their Euclidean distance is at most `tolerance`;
+    the `radius` key is within when `|Δ| ≤ tolerance`.
+  - `hasModelResult(study) -> boolean` in `predictions.js`: `study.measurements != null && study.geometry != null &&
+    !study.processingError && !isHandPlaced(study)`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```js
+// test/measure-request.test.js
+test('measureRequest shapes a lumbar request as the queue always has', () => {
+  const g = { region: 'lumbar', vertebrae: { L1: 1 }, s1_superior: 2, femoral_circles: [], l1_center: [1, 1], image_width: 9 };
+  assert.deepEqual(measureRequest(g, null), { vertebrae: { L1: 1 }, s1_superior: 2, femoral_circles: [], t1_superior: null, t4_centroid: null });
+});
+test('measureRequest hands cervical and full-spine films to their own shapers with the calibration', () => {
+  // build a cervical and a full_spine geometry and a calibration bound to them; assert deepEqual with
+  // cervicalMeasureGeometry(g, cal) and globalSvaMeasureGeometry(g, cal) respectively
+});
+test('measuredGeometry adds the lumbar region to a legacy answer and leaves others alone', () => {
+  const result = deepFreeze({ geometry: { vertebrae: {} } });
+  assert.equal(measuredGeometry('lumbar', result).region, 'lumbar');
+  assert.equal(measuredGeometry('cervical', result).region, undefined);
+  assert.equal(measuredGeometry('lumbar', { geometry: { region: 'full_spine' } }).region, 'full_spine');
+});
+// test/levels.test.js (append)
+test('pointsWithin measures each point by Euclidean distance', () => {
+  const at = (dx, dy) => ({ superior: [[10 + dx, 10 + dy], [20, 10]], inferior: [[10, 30], [20, 30]] });
+  assert.equal(pointsWithin('L3', at(0, 0), at(1.9, 0)), true);
+  assert.equal(pointsWithin('L3', at(0, 0), at(2.1, 0)), false);
+  assert.equal(pointsWithin('L3', at(0, 0), at(1.5, 1.5)), false); // 2.12 px
+});
+test('pointsWithin counts a part present on one side only as moved, and two nulls as equal', () => {
+  const full = { superior: [[10, 10], [20, 10]], inferior: [[10, 30], [20, 30]] };
+  assert.equal(pointsWithin('L3', full, { superior: full.superior, inferior: null }), false);
+  assert.equal(pointsWithin('L3', null, null), true);
+  assert.equal(pointsWithin('L3', full, null), false);
+});
+test('pointsWithin treats a null part like a missing one', () => {
+  const c7 = { superior: [[10, 10], [20, 10]], inferior: [[10, 30], [20, 30]], centroid: null };
+  assert.equal(pointsWithin('C7', c7, { ...c7 }), true);                       // null centroid on both sides
+  assert.equal(pointsWithin('C7', c7, { ...c7, centroid: [15, 20] }), false);  // placed on one side only
+  const c2 = { inferior: [[10, 30], [20, 30]], centroid: null };               // C2 without its centroid
+  assert.equal(pointsWithin('C2', c2, { ...c2 }), true);
+  assert.equal(pointsWithin('C2', c2, { ...c2, centroid: [15, 20] }), false);
+});
+test('pointsWithin compares a head by centre distance and radius change', () => {
+  const head = (x, r) => ({ center: [x, 50], radius: r, rim: null });
+  assert.equal(pointsWithin('FH1', head(100, 20), head(101.9, 21.9)), true);
+  assert.equal(pointsWithin('FH1', head(100, 20), head(100, 22.5)), false);
+});
+// test/predictions.test.js
+test('hasModelResult is a model run that did not fail and was not placed by hand', () => {
+  // a study with measurements, geometry, predictionId -> true; with processingError -> false;
+  // no predictionId and no qc.models (isHandPlaced) -> false; measurements null -> false
+});
+```
+
+- [ ] **Step 2: Run the tests and see them fail**
+
+Run: `node --test test/measure-request.test.js test/levels.test.js test/predictions.test.js`
+Expected: FAIL. The new exports do not exist.
+
+- [ ] **Step 3: Implement `measureRequest`, `measuredGeometry`, `pointsWithin` and `hasModelResult`**
+
+Change `measure-queue.js` `recalculate` to call `measureRequest(geometry, study.calibration)` and
+`measuredGeometry(geometry.region, result)`. Its patch and every other line stay as they are.
+
+- [ ] **Step 4: Run the tests and see them pass**
+
+Run: `node --test test/measure-request.test.js test/levels.test.js test/predictions.test.js test/measure-queue.test.js`
+Expected: PASS. `measure-queue.test.js` passes unchanged: that is the parity check.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add renderer/data/measure-request.js renderer/viewer/measure-queue.js renderer/data/levels.js renderer/data/predictions.js test/measure-request.test.js test/levels.test.js test/predictions.test.js
+git commit -m "feat: shared measure request, Euclidean point test, hasModelResult"
+```
+
+---
+
+### Task 2: Hand levels and the merge
+
+**Files:**
+- Create: `renderer/data/hand-merge.js`, `test/hand-merge.test.js`
+- Modify: `renderer/data/levels.js` (`openEditor`, `assignHeads` `:488-503`), `test/levels.test.js`
+
+**Interfaces:**
+- Consumes: Task 1's `pointsWithin`. Existing: `recordLevels`, `toLabelRecord`, `isPlainRecord`, `LABEL_SCHEMA`
+  (`label-record.js`); `levelsFromGeometry`, `filmTypeDefaults`, `kindOf`, `LEVEL_CODES`, `sameGeometry`
+  (`levels.js`); `projectGeometry`, `projectsLevel` (`level-projection.js`); `levelContours` (`contours.js`).
+- Produces:
+  - `isHandEntry(raw) -> boolean`, for a raw record level or head (HW8). `state` is `edited` or `manual`, or `state`
+    is `not_visible` with `source: 'annotator'`.
+  - `recordProblem(record) -> string|null`. It returns `'not a label record'` unless `isPlainRecord(record)` and
+    `record.levels` is a plain object (and `record.femoral_heads`, when present, is an array). It returns
+    `'a hand-edited level has no usable geometry'` when an `edited`/`manual` entry reads with `geometry: null` through
+    `recordLevels` (P4). Otherwise it returns null. It never requires `schema`.
+  - `handLevels(record) -> { [code]: { visible, source, geometry } }`. The hand codes only, read through
+    `recordLevels` (heads by their `id`, FH1 = 1). A hidden-by-hand entry is `{ visible: false, source: 'annotator',
+    geometry: null }`.
+  - `mergeLevels({ base, region, hand, previous }) -> { levels, model, hand, rekey }`. `rekey` maps each hand head's
+    old code to its new one (`{ FH1: 'FH2' }` when it moved; identity otherwise).
+  - `openEditor` (levels.js) re-keys the saved record's heads to the stored result's slots before `assignHeads`, when
+    both `saved` and `modelGeometry` are given, by the same counterpart rule as `mergeLevels` step 1: each saved head
+    with a circle takes the slot of the unclaimed model circle nearest its centre, within the larger of the two radii;
+    a saved hidden head takes a slot whose model circle has no study circle on it; any other head keeps its id when
+    that slot is free, else the free one. The re-keyed entries serve geometry, `visible`, `source` and the baseline.
+    For a record written in step with the study (every one this plan writes) this is the identity, R9's lone circle
+    at slot 0 included. It covers a file the run could not rewrite (Task 6 step 8), whose numbering is the old one. `base` is the base geometry or null;
+    `region` is the resolved region; `hand` is shaped like `handLevels`' result; `previous` is the geometry of the film
+    the hand heads' annotation file describes, or null (used for heads only, step 3). It returns editor-shaped levels for all 16 codes and the model levels the record compares
+    against, with heads re-slotted (below).
+  - `handShown({ hand, region, carrier }) -> string[]`. The hand codes the projection covers (`projectsLevel` against
+    an editor `{ region }` and `carrier`), visible or hidden, in `LEVEL_CODES` order.
+  - `projectMerged({ levels, model, region, carrier, base, hand }) -> geometry`. It returns
+    `projectGeometry({ region, levels, model }, carrier)` plus HW17's anchors.
+  - `frameFits({ hand, recorded, image }) -> boolean` (HW25). `recorded` and `image` are `{ width, height }`.
+  - `mergedRecord({ levels, model, region, comment, study, image, modelInfo, appVersion, savedAt, mask }) -> record`.
+    It wraps `toLabelRecord`, with `contours = levelContours(mask.pixels, mask.width, mask.height, mask.labels,
+    { levels, model })`. All contours are null when `mask` is null.
+
+**The merge, exactly (design §4.1):**
+1. `model = levelsFromGeometry(base)` (all null when `base` is null). `defaults = filmTypeDefaults(region)`.
+2. For each non-head code: a hand code takes `hand[code]` as it is. Any other code takes `{ visible:
+   defaults.has(code) || model[code] != null, source: model[code] ? 'model' : 'film_type', geometry: model[code] }`.
+3. Heads (P23). `pool` = `base.femoral_circles` in the base's own order: slot k is `pool[k]`, which is how
+   `levelsFromGeometry` reads the stored result (`levels.js:447-448`). The study, the stored result and the rewritten
+   file must agree slot by slot, because the level editor reads the model's heads by slot from the stored result
+   (`levels.js:535-536`). If they did not, both heads would read as edited and the next Save edits would freeze them
+   as hand work. Never read a previous head by slot either (R9: a lone circle sits at slot 0 whichever head it is).
+   1. A hand head keeps its record circle, rim included. Each hand head with a centre, FH1 first, claims as its
+      counterpart the unclaimed pool circle nearest its centre, when that circle's centre lies within the larger of
+      the two radii.
+   2. The heads that are not hand work number `2 − (hand heads, shown or hidden)`. When more pool circles are
+      unclaimed than that, keep the ones nearest a previous centre: `prevCentres` = the centres of
+      `previous.femoral_circles`, less any circle equal (centre and radius within 1e-6) to a shown hand head's circle;
+      pair circle and centre one-to-one, smallest distance first. With no previous centres, keep the circles farthest
+      from every shown hand head's centre (the largest nearest distance), pool order on a tie, so the result does not
+      depend on the backend's order. Each dropped circle is the counterpart of a head hidden by hand (the first hidden hand head takes the
+      first dropped circle); any other dropped circle is simply dropped. This is how a head hidden by hand stays
+      hidden.
+   3. Slots follow the pool: the head a pool circle belongs to (the non-hand head showing it, or the hand head whose
+      counterpart it is) takes that circle's slot k. Heads without a circle (a hand head that claimed none, a non-hand
+      head the pool had no circle for) fill the remaining slots in FH1, FH2 order, hand heads first. A non-hand head
+      without a circle is `{ visible: defaults.has(code), source: 'film_type', geometry: null }`.
+   4. `model.FHk` is `pool[k]` when the pool has a slot k, else null: the model is the stored result read by slot,
+      exactly as the level editor reads it. A hand head is then `edited` or `segmented` against that circle, as the
+      editor would derive it.
+   5. `mergeLevels` also returns `hand` re-keyed to the slots the hand heads took. Every later step uses that
+      returned `hand`: `handShown`, `frameFits`, `reviewMoves`' `exclude` and `handHeads`, `kept`, `projectMerged`.
+
+   A hand head's number can therefore change across a run (Head 1 becomes Head 2); its position never does. A
+   non-hand head's number follows the model's order, as it does after a plain run today.
+
+**Anchors (HW17).** When `base.c7_centroid` is a point and C7 is not in `hand`, the projection's `c7_centroid` is
+the base's: for cervical and full spine. When `base.l1_center` is a point, L1 is not in `hand` and the region is
+`full_spine`, its `l1_center` is the base's. A lumbar film keeps the projection's own value (HW18).
+
+**Frame guard (HW25).** The callers run it only for a side with a hand level the film shows. False when
+`recorded.width !== image.width`. True when `image.height >= recorded.height`. Otherwise it is true only when every
+point of every visible hand level (`pointKeys` accessors, centres for heads, absent parts skipped) has
+`0 ≤ x < image.width` and `0 ≤ y < image.height`.
+
+- [ ] **Step 1: Write the failing tests.** Fixtures go inline, built from `docs/design/level-editor/label-record.example.json` (read with `fs`, as `label-record.test.js` does) and an inline `lumbarGeometry()` like `test/levels.test.js:31`.
+
+```js
+test('isHandEntry follows HW8 for every state and source', () => {
+  const cases = [
+    ['edited', 'model', true], ['edited', 'annotator', true], ['manual', 'annotator', true],
+    ['not_visible', 'annotator', true], ['not_visible', 'film_type', false], ['not_visible', 'model', false],
+    ['segmented', 'annotator', false], ['segmented', 'model', false], ['not_placed', 'annotator', false],
+  ];
+  for (const [state, source, expected] of cases) assert.equal(isHandEntry({ state, source }), expected, `${state}/${source}`);
+});
+test('recordProblem accepts records older versions wrote', () => {
+  const old = structuredClone(EXAMPLE); delete old.schema; delete old.femoral_heads; delete old.levels.C7.centroid;
+  assert.equal(recordProblem(old), null);
+});
+test('recordProblem names a file that is not a record, and a hand level with no geometry', () => {
+  assert.equal(recordProblem([]), 'not a label record');
+  assert.equal(recordProblem({ levels: 3 }), 'not a label record');
+  const broken = structuredClone(EXAMPLE); broken.levels.L2.corners = { sa: [1, 1] };  // L2 is edited in the example
+  assert.equal(recordProblem(broken), 'a hand-edited level has no usable geometry');
+});
+test('handLevels keeps moved, placed and hidden-by-hand levels and nothing else', () => {
+  assert.deepEqual(Object.keys(handLevels(EXAMPLE)).sort(), ['FH2', 'L2', 'L3']);  // the example's edited, manual, edited head
+});
+test('mergeLevels: a hand level wins, others take the base, a dropped level is not resurrected', () => {
+  // base = lumbarGeometry() without L5; hand = { L4: moved, L5: { visible: true, source: 'annotator', geometry: placed } }
+  // expect levels.L4.geometry === hand geometry, levels.L1 equals model L1 with source 'model',
+  // levels.L5 from hand; with hand lacking L5 and base lacking L5, levels.L5.geometry === null
+});
+test('mergeLevels: hidden by hand stays hidden where the model finds the level', () => {
+  // hand = { L5: { visible: false, source: 'annotator', geometry: null } }, base has L5 -> levels.L5.visible === false
+});
+test('mergeLevels keeps T1 and T4 hand levels on a lumbar film', () => { /* hand T1, T4 -> both in levels as given */ });
+test('non-hand heads follow the base\'s slot order, so the study, the stored result and the file agree', () => {
+  // previous femoral_circles [[100,500,40],[300,500,40]]; base [[302,501,40],[99,499,40]]; no hand heads
+  // -> levels.FH1 centre [302,501] and FH2 [99,499] (the base's order); model.FHk deepEquals levelsFromGeometry(base).FHk;
+  //    mergedRecord gives femoral_heads[0] and [1] state 'segmented'
+});
+test('a hand head takes the slot of its model counterpart', () => {
+  // hand FH1 at [300,500,40] with a rim; base [[100,500,40],[301,500,40]]
+  // -> levels.FH2 is the hand circle with its rim, model.FH2 centre [301,500]; levels.FH1 centre [100,500], source
+  //    'model'; the returned hand is keyed FH2; mergedRecord gives femoral_heads id 2 'edited', id 1 'segmented'
+});
+test('a lone hand head is not read as the other head\'s previous position', () => {
+  // previous femoral_circles [[300,500,40]] is the hand FH2 (the study showed only it); hand FH2 at [300,500,40];
+  // the hand head claims nothing (50 and 200 px away, radius 40), so step 2's subtraction leaves no previous centre:
+  // base [[100,500,40],[350,500,40]] -> FH1 [100,500] from the model; the hand head in FH2 with model [350,500]
+  // base [[350,500,40],[100,500,40]] -> the hand head in FH1 with model [350,500]; FH2 [100,500] from the model
+  // (never a second head 50 px from the hand head)
+});
+test('a head hidden by hand stays hidden when the base finds both heads, in either order', () => {
+  // hand FH1 { visible: false, source: 'annotator' }; previous [[300,500,40]] (the untouched head)
+  // base [[99,499,40],[301,500,40]] -> FH2 visible at [301,500] (source 'model'), FH1 hidden with model [99,499]
+  // base [[301,500,40],[99,499,40]] -> FH1 visible at [301,500], FH2 hidden with model [99,499]
+  // either way exactly one visible head, at [301,500]
+});
+test('a base with one circle and no hand heads fills FH1, as the stored result reads it', () => {
+  // previous [[100,500,40],[300,500,40]]; base [[301,500,40]] -> levels.FH1 centre [301,500]; FH2 geometry null
+});
+test('projectMerged keeps the base image fields and anterior side, and the stored result still matches', () => {
+  // cervical base with image_width/height, source_sha256, coordinate_space, anterior_side; carrier carries
+  // predictionId 'p1', qc.models; geometry = projectMerged(...); assert those keys equal the base's and
+  // predictionMatchesStudy({ ...carrier, geometry, measurements: {} }, { prediction_id: 'p1', geometry: base, measurements: {} })
+});
+test('projectMerged carries the model anchors where C7 and L1 are untouched', () => {
+  // full_spine base with c7_centroid [5,5] and l1_center [7,7]: untouched -> equal; hand C7 -> projection's own
+});
+test('frameFits: same width; a shorter image only when every hand point is inside', () => {
+  const hand = { L4: { visible: true, source: 'annotator', geometry: { superior: [[10, 100], [20, 100]], inferior: [[10, 150], [20, 150]] } } };
+  assert.equal(frameFits({ hand, recorded: { width: 400, height: 600 }, image: { width: 400, height: 600 } }), true);
+  assert.equal(frameFits({ hand, recorded: { width: 400, height: 600 }, image: { width: 401, height: 600 } }), false);
+});
+test('frameFits accepts a shorter image when every hand point is inside', () => {
+  // image height 200 -> true; image height 150 -> false (y = 150 is outside)
+});
+test('mergedRecord re-derives states against the new model and keeps the date it is given', () => {
+  // hand L4 moved over a new base -> levels.L4.state 'edited' with model_corners of the new base;
+  // untouched L3 -> 'segmented'; hidden-by-hand L5 -> 'not_visible'/'annotator';
+  // saved_at and app_version equal the arguments; validateAgainst(SCHEMA, record).ok === true
+});
+test('the merge never mutates its inputs', () => { /* deepFreeze base, hand, previous; call each export */ });
+// levels.test.js
+test('openEditor re-keys a stale record\'s heads to the stored result\'s slots', () => {
+  // record FH1 edited at [300,500,40] (rim), FH2 segmented at [100,500,40]; model [[99,499,40],[301,500,40]];
+  // study [[99,499,40],[300,500,40]] -> FH1 [99,499] segmented; FH2 the hand circle with its rim, edited against
+  // [301,500]; nothing reads as an unsaved change on open
+});
+test('openEditor re-keys a stale hidden head', () => {
+  // record FH1 not_visible (annotator), FH2 segmented [300,500,40]; model [[301,500,40],[99,499,40]];
+  // study [[301,500,40]] -> FH1 visible and segmented at [301,500]; FH2 hidden
+});
+test('openEditor leaves a record written in step with the study as it is', () => {
+  // R9: record FH1 not_visible, FH2 edited at [300,500,40]; model [[99,499,40],[301,500,40]]; study [[300,500,40]]
+  // -> the same levels as before this change
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/hand-merge.test.js`. Expected: FAIL (the module does not exist).
+- [ ] **Step 3: Implement the module** with the signatures and rules above. Keep it pure: no store, no DOM, no I/O.
+- [ ] **Step 4: Run and see them pass.** Run: `node --test test/hand-merge.test.js test/label-record.test.js test/level-projection.test.js test/levels.test.js test/level-editor.test.js`. Expected: PASS (the last two: the editor's existing tests still pass with the re-key).
+- [ ] **Step 5: Commit** with `git add renderer/data/hand-merge.js renderer/data/levels.js test/hand-merge.test.js test/levels.test.js`, message `feat: hand-merge — hand levels, the merge, the frame guard, the rewritten record; the editor re-keys stale heads`.
+
+---
+
+### Task 3: The review test, the unsaved test and the reason line
+
+**Files:**
+- Modify: `renderer/data/hand-merge.js`, `renderer/data/status.js`, `renderer/components/measurements.js`,
+  `renderer/screens/analysis.js` (`toggleReviewed`, `:1169-1180`)
+- Test: `test/hand-merge.test.js`, `test/status.test.js`, `test/measurements.test.js` (if it exists; else add the
+  panel case to `test/status.test.js`)
+
+**Interfaces:**
+- Produces:
+  - `REVIEW_TOLERANCE = 2` and `reviewMoves({ before, after, beforeRegion, afterRegion, exclude = [], handHeads = [],
+    tolerance = REVIEW_TOLERANCE }) -> string[]` in `hand-merge.js`. `before` and `after` are geometries; `exclude` is the hand codes the film shows; `handHeads` is
+    the hand heads' circles `[{ center, radius }]`. It returns the moved codes in `LEVEL_CODES` order.
+  - `hasCommittedEdits({ study, oldModel, record }) -> boolean` in `hand-merge.js` (§4.6).
+  - `hasUnsavedEdits({ held, study, oldModel, record }) -> boolean` in `hand-merge.js`: `held ||
+    (study.qc?.manual_edits?.landmarks === true && hasCommittedEdits({ study, oldModel, record }))`. This is THE
+    unsaved rule. Tasks 6, 8 and 10 all call it, with the same reads ("the unsaved reads"):
+    - `held = editorHoldsEdits(state, id)` (Task 5);
+    - only when `manual_edits.landmarks` is true: `oldModel = getPrediction(id)?.geometry ?? (await
+      predictionFacts(id))?.geometry ?? null`, read whether or not the film names an annotation file;
+    - `record` = the parsed annotation file, or null when the study names none or it is missing. (A damaged file
+      stops the film before this rule matters.)
+
+    A discarded, never-saved film (Discard commits the model back, and sets `manual_edits.landmarks`) shows the old
+    model, so it is not unsaved.
+  - `REVIEW_MOVED = 'review_moved'`, `withReviewMoved(qc, by, codes) -> qc`, `reviewMovedText(qc) -> string|null`,
+    `reviewPatch(study, reviewedAt) -> { reviewedAt, qc }` in `status.js`. `by` is `'rerun'` or `'import'`;
+    `qc.review_moved = { by, codes }`.
+
+**The review test (HW9).**
+- When `beforeRegion !== afterRegion`, every non-excluded code placed on either side is moved.
+- Otherwise, each non-head code not in `exclude` is moved unless
+  `pointsWithin(code, levelsFromGeometry(before)[code], levelsFromGeometry(after)[code], tolerance)`.
+- Heads, as a set:
+  1. `A` = `after.femoral_circles` minus any circle equal (centre and radius within 1e-6) to one in `handHeads`.
+  2. `B` = `before.femoral_circles`.
+  3. Each circle in `A` must pair with a distinct circle in `B`: centre and radius each within `tolerance`, taking
+     the better of the two pairings.
+  4. The circles of `B` left unpaired must number at most `handHeads.length`.
+  5. If either check fails, the moved codes gain `FH1` and `FH2`, less any code in `exclude`.
+
+**The committed-unsaved test (§4.6).** It is true when some code covered by the study's projection (`projectsLevel`
+against an editor `{ region: studyRegion(study) }`, heads compared as sets with a 1e-6 tolerance) has a study level
+that differs (`sameGeometry`) both from `levelsFromGeometry(oldModel)[code]` and from the record's level (`recordLevels(record)[code]`,
+visible and placed, else null). Null is equal to null. C7 is compared without its `centroid` key on all three sides,
+and a C7 whose remaining parts are all absent counts as null: the study never stores a placed C7 centroid as the part
+(`levels.js:420-427`), while the record keeps it. Never read `geometry.c7_centroid` for this test (it holds the quad
+mean or the model anchor). Only `hasUnsavedEdits` calls it.
+
+**The reason line (HW11, P5).**
+- After a run: `Re-run moved L3, L4 since the review — check them`, or with one code
+  `Re-run moved L3 since the review — check it`.
+- After an import: `L3, L4 differ from the reviewed film — check them`, or with one code
+  `L3 differs from the reviewed film — check it`.
+
+`reviewReasons(study)` puts the line first when it is present. `measurementWarnings(qc, region)` puts it first too,
+and the cervical and full-spine filter never removes it. `reviewPatch(study, reviewedAt)` returns `qc` without
+`review_moved` when `reviewedAt` is a string. When unmarking, it returns `study.qc` unchanged. `toggleReviewed`
+writes `reviewPatch(open, reviewedAt)` in its one `setState`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```js
+// hand-merge.test.js
+test('reviewMoves: 1.9 px kept, 2.1 px moved, a 1.5/1.5 diagonal moved', () => { /* L3 shifted on `after` */ });
+test('reviewMoves: a level that appears or disappears is moved, a partial endplate gaining a part too', () => {});
+test('reviewMoves: excluded hand codes are left out', () => { /* L4 moved but exclude ['L4'] -> [] */ });
+test('a head swap is not a move', () => {
+  // before circles [[100,500,40],[300,500,40]], after [[300,501,40],[101,500,40]] -> []
+});
+test('a hand head is left out and the model head still counts', () => {
+  // handHeads [{center:[100,500],radius:40}]; before has both heads; after has the hand head plus the other head moved 5 px -> ['FH2'] or ['FH1'] per exclude
+});
+test('reviewMoves: a region change moves every code shown', () => {});
+test('an unchanged cervical film has no moves, and neither has an unchanged full-spine film', () => {
+  // before and after the same cervical geometry with C2..C7 (C7 centroid null from levelsFromGeometry) -> [];
+  // the same for a full_spine geometry
+});
+test('hasCommittedEdits: an edit committed after the last save is unsaved', () => {
+  // study L4 at hand position B, record L4 at A, old model L4 at M -> true
+});
+test('hasCommittedEdits: a study showing the saved hand level, or a model left by an old re-run, is not', () => {
+  // study L4 === record L4 -> false; study L4 === oldModel L4 (record differs) -> false
+});
+test('a saved C7 with a placed centroid is not unsaved', () => {
+  // record C7 manual with corners and centroid [15,20]; study shows those corners (centroid null in the study);
+  // oldModel C7 elsewhere -> false. An untouched model C7 with no record centroid -> false
+});
+test('hasUnsavedEdits: a held editor; a committed edit; a discarded never-saved film is not', () => {
+  // held true -> true; landmarks true, study L4 differs from oldModel and record null -> true;
+  // landmarks true, study equals oldModel, record null -> false; landmarks false -> false whatever the levels
+});
+// status.test.js
+test('a review_moved key reads Needs review and names the codes', () => {
+  const study = { measurements: CLEAN.measurements, qc: { review_moved: { by: 'rerun', codes: ['L3', 'L4'] } } };  // CLEAN: status.test.js:134
+  assert.equal(deriveStatus(study), 'rev');
+  assert.equal(reviewReasons(study)[0], 'Re-run moved L3, L4 since the review — check them');
+  assert.equal(reviewMovedText({ review_moved: { by: 'import', codes: ['L3'] } }), 'L3 differs from the reviewed film — check it');
+});
+test('marking reviewed drops the review_moved line; unmarking leaves qc alone', () => {
+  const study = { qc: { review_moved: { by: 'rerun', codes: ['L3'] }, models: { vertebrae: 'x' } } };
+  assert.deepEqual(reviewPatch(study, '2026-12-12T00:00:00.000Z').qc, { models: { vertebrae: 'x' } });
+  assert.equal(reviewPatch(study, null).qc, study.qc);
+});
+test('the Measurements panel shows the review_moved line on every region', () => {
+  // measurementWarnings({ review_moved: … }, 'cervical')[0] is the line; same for 'full_spine' and 'lumbar'
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/hand-merge.test.js test/status.test.js`. Expected: FAIL.
+- [ ] **Step 3: Implement** the rules above. Wire `toggleReviewed` to `reviewPatch`. That change is DOM-side: check it in Task 11's smoke.
+- [ ] **Step 4: Run the whole unit suite.** Run: `node --test test/*.test.js`. Expected: PASS, including the pinned `status.test.js:224-240` (a mark never removes a derived reason).
+- [ ] **Step 5: Commit** with the message `feat: the 2 px review test, the committed-edit test, the review_moved reason`.
+
+---
+
+### Task 4: Main-process reads — missing versus damaged, and a stored result's facts
+
+**Files:**
+- Modify: `store-io.js`, `main.js` (beside `:381`), `preload.js` (beside `:29-31`), `renderer/api.js`, `bundle-io.js`
+  (`namedJson` `:248`, `readEntry` `:272`)
+- Test: `test/store-io.test.js`, `test/api.test.js`, `test/api-persistence.test.js`, `test/bundle-io.test.js`
+
+**Interfaces:**
+- Produces:
+  - `readJsonStatus(filePath) -> Promise<{ status: 'missing' } | { status: 'damaged' } | { status: 'ok', value }>`
+    in `store-io.js`. ENOENT gives `missing`. Any other read error (EACCES, EBUSY, EISDIR), a parse failure, or a
+    value that is not a plain object gives `damaged`.
+  - `pngSize(base64) -> { width, height } | null` in `store-io.js`. It reads the PNG signature and the IHDR width and
+    height (bytes 16–23, big-endian). Anything else gives null.
+  - `sidecarFacts(sidecar) -> { predictionId, width, height, geometry, measurements, qc } | null` in `store-io.js`.
+    It returns null when the sidecar is not a plain object or has no geometry; `width`/`height` come from
+    `pngSize(sidecar.image_png)` and are null when that is null.
+  - IPC `read-label-record` (name): `labelPath(name)`, then `readJsonStatus`. The record arrives as
+    `{ status: 'ok', record }`. The handler never rejects: an invalid name (`labelPath` throws) gives
+    `{ status: 'damaged' }`.
+  - IPC `prediction-facts` (id): `readJsonOrNull(predictionPath(id))`, then `sidecarFacts`. The handler never
+    rejects: a missing, unparsable or unreadable sidecar (`readJsonOrNull` rethrows EACCES and EBUSY) and an invalid
+    id give null.
+  - `readLabelRecord(name)` and `predictionFacts(id)` in `api.js`. They are reads, so not gated by `assertWritable`.
+    They still reject with BRIDGE_UNAVAILABLE when there is no bridge, as every api call does; callers treat that
+    rejection as `damaged` and null respectively.
+  - `readBundle` entries gain `model: sidecarFacts(parsed sidecar) | null` (P1). `namedJson` returns the parsed object
+    with its status, and `has.prediction` keeps its meaning.
+  - IPC `backup-predictions` (ids) and `settle-prediction-backups` ({ restore, discard }) (P20), through
+    `predictionPath(id)` (which validates the id) and a backup path beside it, `<id>.json.import-backup`. Neither
+    handler rejects. Nothing lists `predictions/` (no readdir), so a backup left behind is never read; the next
+    backup of that id overwrites it. An import cut off between placement and its state change (the app closed) leaves
+    those films on the bundle's stored result under their old `predictionId`, so they read FILM UNAVAILABLE until the
+    bundle is imported again (P20); the confirm therefore blocks closing the window while it runs (Task 10).
+    - `backup-predictions` gives `{ [id]: 'saved' | 'none' | 'failed' }`: `copyFile` to the backup path; ENOENT
+      gives `none` (and removes any old backup of that id); any other error, or an invalid id, gives `failed`.
+    - `settle-prediction-backups` gives `{ [id]: 'restored' | 'removed' | 'discarded' | 'failed' }`. For a
+      `restore` id: rename the backup over `<id>.json` (`restored`), or, with no backup, unlink `<id>.json`, ENOENT
+      included (`removed`). For a `discard` id: unlink the backup, ENOENT included (`discarded`). Any other error
+      gives `failed`.
+  - `backupPredictions(ids)` and `settlePredictionBackups({ restore, discard })` in `api.js`, gated by
+    `assertWritable` like the other writes.
+
+- [ ] **Step 1: Write the failing tests.** In `store-io.test.js`, use the `tempDir` and `after` cleanup already there.
+
+```js
+test('readJsonStatus tells a missing file from a damaged one', async () => {
+  const dir = await tempDir('status-');
+  assert.deepEqual(await readJsonStatus(path.join(dir, 'none.json')), { status: 'missing' });
+  await writeFile(path.join(dir, 'bad.json'), '{', 'utf8');
+  assert.deepEqual(await readJsonStatus(path.join(dir, 'bad.json')), { status: 'damaged' });
+  await writeFile(path.join(dir, 'list.json'), '[1]', 'utf8');
+  assert.deepEqual(await readJsonStatus(path.join(dir, 'list.json')), { status: 'damaged' });
+  await mkdir(path.join(dir, 'dir.json'));
+  assert.deepEqual(await readJsonStatus(path.join(dir, 'dir.json')), { status: 'damaged' }); // EISDIR, a refused read
+  await writeFile(path.join(dir, 'ok.json'), '{"a":1}', 'utf8');
+  assert.deepEqual(await readJsonStatus(path.join(dir, 'ok.json')), { status: 'ok', value: { a: 1 } });
+});
+test('pngSize reads the IHDR of a PNG and nothing else', () => {
+  // a 1x1 PNG base64 literal -> { width: 1, height: 1 }; a hand-built 400x600 header -> { width: 400, height: 600 };
+  // 'AAAA' -> null; '' -> null
+});
+test('sidecarFacts takes the id, the image size and the model result', () => { /* … */ });
+// main-process handlers are not unit-tested here; put the two backup helpers in store-io.js as
+// backupFile(src, backup) -> 'saved'|'none'|'failed' and settleBackup(src, backup, op) -> outcome, and test them:
+test('backupFile and settleBackup copy aside, put back, remove and discard', async () => {
+  // saved then restored gives the old bytes back; none then restore removes a file placed meanwhile;
+  // discard removes the backup; a missing file under restore or discard is not an error
+});
+// api.test.js: pass-through, IPC-prefix strip and BRIDGE_UNAVAILABLE for readLabelRecord and predictionFacts
+// api-persistence.test.js: both still reach the bridge after disablePersistence
+// bundle-io.test.js
+test('readBundle passes the bundle sidecar facts through as model', async () => {
+  // an exported study with a prediction.json whose image_png is a 2x3 PNG -> entry.model.width 2, .height 3,
+  // .predictionId and .geometry from the file; an entry without a sidecar -> model null
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/store-io.test.js test/api.test.js test/api-persistence.test.js test/bundle-io.test.js`. Expected: FAIL.
+- [ ] **Step 3: Implement** the three functions, the two channels, the preload keys and the api wrappers. Add no new top-level main-process file: that would need `package.json` `build.files`, `electron-builder.preview.yml` and `tools/packaging/check_desktop_bundle.cjs` to change too.
+- [ ] **Step 4: Run and see them pass, plus the syntax check.** Run: `node --test test/store-io.test.js test/api.test.js test/api-persistence.test.js test/bundle-io.test.js test/main-process-syntax.test.js`. Expected: PASS. No test checks that a channel name matches across the three files: Task 11's smoke does.
+- [ ] **Step 5: Commit** with the message `feat: read-label-record, prediction-facts and prediction backups; bundles carry their sidecar facts`.
+
+---
+
+### Task 5: Annotation-file writes under the latch
+
+**Files:**
+- Modify: `renderer/level-editor.js`
+- Test: `test/level-editor-wiring.test.js` (its `withBridge`/`withStore`/`labelBridge` harness, ids from its free
+  gaps `SP-9541..9549`)
+
+**Interfaces:**
+- Consumes: Task 4's `readLabelRecord`. Existing: `saveLabelRecord`, `deleteLabelRecord`, `withRecordFlags`, the
+  private `holdWrite`/`saving`/`writeEnded`.
+- Produces:
+  - `labelWritesIdle() -> Promise<void>`. It waits only while `saving` is held. It never waits for a bulk flag sync
+    and never takes the latch.
+  - `replaceLabelRecord({ studyId, addedAt, file, studyLabelFile, expect, savedAt, record, changed = 'it changed
+    during the run' }) -> Promise<{ status: 'written' } | { status: 'skipped', reason } | { status: 'failed', reason }>`
+    (P17). `file` is the name to write. `studyLabelFile` is the study's `labelFile` as the caller read it (`?? null`).
+    `expect` is `'present'` (overwrite the file read earlier, whose `saved_at` was `savedAt`, compared as `?? null`)
+    or `'missing'` (create it; there must be no file). `changed` is the skip reason, so the import can say
+    `changed during the import`. It never rejects. Steps:
+    1. Wait `while (saving)`, then hold the latch kind `'rewrite'`.
+    2. Re-read with `readLabelRecord(file)`; a rejection reads as damaged.
+    3. Skip with reason `changed` unless all of these hold: the study with `studyId` still has `addedAt`; its
+       `labelFile ?? null` equals `studyLabelFile`; and the read gives `{ status: 'ok' }` with
+       `(record.saved_at ?? null) === savedAt` under `'present'`, or `{ status: 'missing' }` under `'missing'`.
+       One exception: when `studyLabelFile` is null (a fresh name), any read status is accepted as long as no live
+       study names `file` (compared case-insensitively, as writeRecord's cleanup does). A leftover file at a fresh
+       name (S28's orphans, a failed unlink) is replaced, as an import and Save edits replace it today.
+    4. Write `withRecordFlags(record, liveStudy.flags)` with `saveLabelRecord`.
+    5. Apply writeRecord's deleted-meanwhile cleanup (`:381-391`).
+
+    A thrown save gives `failed` with the fixed reason `its annotation file could not be written`, never the error's
+    own message (it can carry a path, `main.js:383-386`); Task 6's `recordWarning` and the batch clause carry it. It never touches the study: the caller sets the study's
+    `labelFile` to `file` only after `written`.
+  - `editorHoldsEdits(state, studyId) -> boolean`: `hasStashedEditor(studyId) || (state.editing && state.openId ===
+    studyId)`.
+  - `saveLevelEdits` waits while `saving` is `'review'`, `'flags'` or `'rewrite'` (`:412`).
+
+- [ ] **Step 1: Write the failing tests**
+
+```js
+test('replaceLabelRecord writes over the file it read, with the study's flags, and keeps the date it was given', async () => {
+  // bridge: readLabelRecord -> { status: 'ok', record: { saved_at: 'T0', …} }; record to write has saved_at 'T0'
+  // -> status 'written'; the saved object's flags equal the live study's flags; saved_at === 'T0'
+});
+test('replaceLabelRecord skips a file whose saved_at changed since it was read', async () => { /* -> skipped */ });
+test('replaceLabelRecord creates a file only when none is there', async () => {
+  // expect 'missing', studyLabelFile null, readLabelRecord -> missing -> written; -> ok -> skipped
+});
+test('replaceLabelRecord replaces a leftover file at a fresh name no study holds', async () => {
+  // studyLabelFile null, expect 'missing', readLabelRecord -> ok (an orphan) -> written;
+  // the same with another live study naming that file -> skipped
+});
+test('replaceLabelRecord writes to the name a study already holds when that file is missing', async () => {
+  // study.labelFile 'x.label.json', file 'x.label.json', studyLabelFile 'x.label.json', expect 'missing',
+  // readLabelRecord -> missing -> written. A study added this session has no labelFile key: studyLabelFile null matches
+});
+test('a Save edits clicked during a rewrite waits for it instead of being dropped', async () => {
+  // hold the bridge's saveLabelRecord for the rewrite; call saveLevelEdits meanwhile; release; both writes happen in order
+});
+test('labelWritesIdle does not wait for a bulk flag sync between films', async () => { /* … */ });
+test('editorHoldsEdits: a stashed editor, or the open film in edit mode', async () => {
+  // a stash exists only when an editor with unsaved changes goes away (level-editor.js:85-90), and
+  // enterLevelEditor returns at once unless the film is open on the Analysis screen (:226, :248-249):
+  // setState({ openId: id, screen: 'analysis' }); await enterLevelEditor(id); toggleLevelVisible('T1');
+  // setState({ openId: null, editing: false, levelEditor: null }); assert hasStashedEditor(id); then forgetLevelEditor(id)
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/level-editor-wiring.test.js`. Expected: FAIL.
+- [ ] **Step 3: Implement** the three exports and the wait-list change.
+- [ ] **Step 4: Run and see them pass.** Run: `node --test test/level-editor-wiring.test.js test/study-flags.test.js`. Expected: PASS.
+- [ ] **Step 5: Commit** with the message `feat: replaceLabelRecord under the write latch; editorHoldsEdits`.
+
+---
+
+### Task 6: The run core keeps hand work
+
+**Files:**
+- Modify: `renderer/screens/analysis.js` (`segmentStudy` `:289-533`, `imageInfo` `:739-783`, the handlers
+  `:1124-1180`, `changeRegion`), `renderer/components/viewer.js` (`:1643-1646`), `renderer/level-editor.js`
+  (the import lock on Edit and Save edits), `renderer/data/status.js` (`reviewBlockedReason`)
+- Create: `test/hand-work-run.test.js`
+- Test: `test/ensure-film.test.js`, `test/failure-run.test.js` (both must still pass unchanged), `test/status.test.js`
+  (`reviewBlockedReason` with `importing: true` returns `'Wait for the import to finish.'`; a demo still returns
+  `REVIEW_DEMO`)
+
+**Interfaces:**
+- Consumes: Tasks 1–5. `measure`, `readLabelRecord`, `predictionFacts` from `api.js` (new imports in analysis.js).
+  `getPrediction` from viewer.js.
+- Produces:
+  - `imageFacts(images) -> Promise<{ sha256, width, height, maskPixels, labels }>`. It is `imageInfo`'s pixel and
+    hash block (`:760-777`), split out. `imageInfo` calls it, and its behaviour does not change.
+  - `storedImageFacts(studyId) -> Promise<{ sha256, width, height, maskPixels, labels, geometry }>`. It reads the
+    sidecar on disk with `loadPrediction`, decodes it with `loadStudyImages`, takes `imageFacts`, then closes the
+    images. It never touches the image cache and never checks `predictionMatchesStudy`. It rejects when there is no
+    sidecar. Task 10 uses it.
+  - `segmentStudy` outcomes. Successes add fields only when they apply, so `{ ok: true }` stays exactly that for a
+    film with no file and no mark:
+    - `{ ok: true, kept?: n, review?: 'kept'|'lost', moved?: string[], recordWarning?: string, warning? }`.
+      `kept` is `shown.length`: the hand levels the film shows, hidden ones included. A hand level outside the film's
+      region is not counted. `recordWarning` is the bare reason (`it changed during the run`), never a sentence.
+    - `{ skipped: true, unsaved: true }`
+    - `{ skipped: true, reason: 'its annotation file is damaged' | 'its hand levels fall outside the new image' |
+      'wait for the import to finish' }`
+  - `rerunToastText` comes from Task 7. Build Task 7's pure texts first if you work out of order; its Interfaces
+    block fixes the names.
+
+**The new steps (design §4.5), at today's line numbers:**
+0. Beside today's first checks (`:342`): when `getState().flagsBusy === 'import'`, return `{ skipped: true, reason:
+   'wait for the import to finish' }`. Interactive: toast `Wait for the import to finish.` (P19).
+1. After the view and region re-checks on `current` (`:379-391`), before `crypto.randomUUID()` (`:392`). These awaits
+   sit before the `try` at `:396`, and `segmentStudy` must never reject, so every read here is caught:
+   - If `current.labelFile`: `await labelWritesIdle()`, then `readLabelRecord(current.labelFile)`; a rejection reads
+     as `damaged`.
+     - `damaged`, or `ok` with `recordProblem(record)` non-null: return `{ skipped: true, reason: 'its annotation
+       file is damaged' }`. Interactive: toast `Could not re-run: its annotation file is damaged.` No failure mark.
+     - `missing`: no record.
+   - Whether or not there is a file, the unsaved reads (Task 3): when `current.qc?.manual_edits?.landmarks`,
+     `oldModel = getPrediction(studyId)?.geometry ?? (await predictionFacts(studyId))?.geometry ?? null`; a rejection
+     gives null.
+   - After these awaits, re-read `current` from `getState()` and repeat every check that ran before them: the
+     batch-started check (`:342`, with its toast), `deletingStudies` (`:370`), the view and region checks
+     (`:379-391`), and `revision` and `addedAt` in today's forms (`:349`, `:361`). A region or view changed by hand
+     meanwhile bumps only `runsByStudy`, never `runRevision`, so only the re-read catches it.
+2. Synchronously, right before `setState({ running: studyId, … })`: if `hasUnsavedEdits({ held:
+   editorHoldsEdits(getState(), studyId), study: live, oldModel, record })`, return `{ skipped: true, unsaved: true }`.
+   Interactive: toast `Save or discard this film's edits before re-running.`
+3. Predict and Cancel stay as they are.
+4. After `stillHere` (`:429-434`) and `response.calibration` (`:438`), before the sidecar write (`:446`):
+   - `carrier = { ...stillHere, geometry: response.geometry, predictionId: requestId, qc: response.qc ?? null }`
+     (trap 1); `region = studyRegion(carrier)`; `hand = record ? handLevels(record) : {}`;
+     `shown = handShown({ hand, region, carrier })`.
+   - Frame guard, when `shown` is non-empty: `frameFits({ hand, recorded: { width: record.image.width_px, height:
+     record.image.height_px }, image: images })`. When it fails: dispose the images, clear `running`, and return
+     `{ skipped: true, reason: 'its hand levels fall outside the new image' }`. Nothing is written. Interactive:
+     toast `Could not re-run: its hand levels fall outside the new image.`
+   - `shown` empty: the fast path (HW16). `geometry`, `measurements` and `qc` are the response's, and there is no
+     measuring call.
+   - Otherwise:
+     - `{ levels, model, hand } = mergeLevels({ base: response.geometry, region, hand, previous: stillHere.geometry })`.
+       From here on `hand` is the returned one (its heads may have changed slot, P23). Recompute `shown =
+       handShown({ hand, region, carrier })` with it for `exclude`, `kept` and `manual_edits.femoral`; the earlier
+       `shown` served only the frame guard and the fast-path test, which do not depend on head numbers.
+     - `projected = projectMerged({ levels, model, region, carrier, base: response.geometry, hand })`.
+     - `result = await measure(measureRequest(projected, finalCalibration))`, where `finalCalibration` =
+       `preferReviewedCalibration(response.calibration, calibrationForStudy(stillHere))`. Re-check the revision.
+     - `geometry = measuredGeometry(projected.region, result)`; `measurements = result.measurements`.
+     - `qc = { ...response.qc, ...(result.qc?.coverage ? { coverage } : {}), manual_edits: { landmarks: true, femoral:
+       shown.includes('FH1') || shown.includes('FH2') } }`.
+     - A rejected measure throws into today's catch (`:529-532`): the film reads Failed and keeps its old result,
+       because nothing has been written yet.
+   - Review:
+     - `live` = the study read from `getState()` with no await before the write.
+     - `wasReviewed = isReviewed(live)`.
+     - `moved = reviewMoves({ before: live.geometry, after: geometry, beforeRegion: studyRegion(live), afterRegion:
+       region, exclude: shown, handHeads: the circles of the shown hand heads })`.
+     - `keep = wasReviewed && moved.length === 0`.
+     - When `wasReviewed && !keep`: `qc = withReviewMoved(qc, 'rerun', moved)`.
+   - Image facts, when a rewrite will follow (`record` read `ok`): `facts = await imageFacts(images)`, before the
+     images are cached or disposed (trap 9). Re-check the revision.
+5. `savePrediction(studyId, response)` (raw) and the cache and dispose stay as they are.
+   `recordPrediction(studyId, response, geometry)`: the third argument is the merged geometry.
+6. The commit `setState` (`:504-516`) writes `geometry`, `measurements`, `qc` and
+   `reviewedAt: keep ? s.reviewedAt : null`.
+   - It keeps `running` set when a rewrite follows, with `runStage.message: 'Updating the annotation file'`.
+     Otherwise it clears `running` as today.
+   - `anteriorSide`, `predictionId`, `calibration`, `thumbnail` and `processingError` are written as today.
+7. `forgetLevelEditor` and `forgetFilmWindow` stay as they are.
+8. Rewrite: `replaceLabelRecord({ studyId, addedAt, file: current.labelFile, studyLabelFile: current.labelFile,
+   expect: 'present', savedAt: record.saved_at ?? null, record: mergedRecord({ levels, model, region, comment:
+   record.comment, study: live after commit, image: { file: fileName, ...facts }, modelInfo: { name:
+   qc.models?.vertebrae ?? 'none', version: qc.model_versions?.vertebrae ?? 'unknown' }, appVersion:
+   record.app_version ?? APP_VERSION, savedAt: record.saved_at ?? <the run's time as an ISO string>, mask: { pixels:
+   facts.maskPixels, width, height, labels: facts.labels } }) })`.
+   - On the fast path `levels`/`model` come from `mergeLevels` too, so the file still describes the new model.
+   - A result that is not `written` sets `recordWarning` to its bare reason.
+   - Any qc `review_moved` the film carried is gone unless this run set a new one: `qc` is the response's (HW11, "the
+     next run clears it").
+9. Clear `running` and `runStage` (only if this run still owns them). Then return. Interactive: show
+   `rerunToastText(outcome)` when it is non-null (P12).
+
+The toolbar Re-run (`viewer.js:1643`) is also disabled when `hasStashedEditor(study.id)`, with the title
+`Save or discard this film's edits before re-running` (P11).
+
+**The import lock (P19).** While `flagsBusy === 'import'`, these refuse, each disabled where it is a control, titled
+or toasted with `flagsRefusal`'s sentence `Wait for the import to finish.` (`renderer/study-flags.js:27-34`):
+- the toolbar Re-run (`viewer.js:1643`) and the run handler (`analysis.js:1146`);
+- the run card's buttons, which share that handler;
+- RUN WITH MARKS (`analysis.js:1128`);
+- Edit (`enterLevelEditor`, `level-editor.js:223`) and Save edits (`saveLevelEdits`);
+- Mark reviewed (`toggleReviewed`, `analysis.js:1169`). `reviewBlockedReason({ study, running, pending, importing =
+  false })` (`status.js:157`) gains the flag: after the demo check it returns `REVIEW_IMPORTING = 'Wait for the
+  import to finish.'`. Both callers (`analysis.js:1174`, `:1392`) pass `importing: live.flagsBusy === 'import'`;
+- the region and orientation selects (`changeRegion`, beside `regionLock`, `analysis.js:111-118`).
+
+Opening a film and reading it stay allowed.
+
+- [ ] **Step 1: Write the failing tests** in `test/hand-work-run.test.js`. Copy the harness from `test/ensure-film.test.js:229-255`: fake `createImageBitmap` sized 400×600, `document`, `ImageData`, `setFilePayload`, `t.mock.timers`, `withBridge`. Add bridge keys `readLabelRecord`, `predictionFacts`, `measure`, `saveLabelRecord`, `loadLabelRecord`. Use ids SP-9150 and up.
+
+```js
+test('a run over a film with no annotation file gives today\'s patch and keeps a mark the run does not move', async t => {
+  // reviewed study whose geometry equals the response's -> outcome { ok: true, review: 'kept' }; reviewedAt kept;
+  // bridge.measure never called; readLabelRecord never called (no labelFile)
+});
+test('a run over a hand file keeps the hand level, measures once, stores the raw response and keeps the file date', async t => {
+  // record: L4 edited at hand corners, saved_at 'T0', app_version 'v1.2.0'
+  // expect: measure called once; its request vertebrae.L4 equals the hand corners
+  //         savePrediction received response.geometry.vertebrae.L4 (the model's) unchanged
+  //         store geometry vertebrae.L4 equals the hand corners; qc.models kept; qc.manual_edits.landmarks true
+  //         saved record: saved_at 'T0', app_version 'v1.2.0', levels.L4.state 'edited', levels.L3.state 'segmented'
+  //         outcome.kept === 1
+});
+test('a failed measure leaves the old result and writes no sidecar', async t => {
+  // measure rejects 'backend gone' -> outcome { ok: false, reason: 'backend gone' }; savePrediction not called;
+  // geometry unchanged; processingError 'backend gone'; saveLabelRecord not called
+});
+test('a damaged annotation file stops the run before predict, with no failure mark', async t => {
+  // readLabelRecord -> { status: 'damaged' } -> deepEqual { skipped: true, reason: 'its annotation file is damaged' };
+  // predict not called; processingError stays null; running null
+});
+test('a missing annotation file runs as a plain run and creates none', async t => { /* saveLabelRecord not called */ });
+test('a film with a stashed editor is skipped as unsaved before running is set', async t => {
+  // make a stash: setState({ openId: id, screen: 'analysis' }); await enterLevelEditor(id); toggleLevelVisible('T1');
+  // setState({ openId: null, editing: false, levelEditor: null }); assert hasStashedEditor(id)
+  // -> deepEqual { skipped: true, unsaved: true }; predict not called; a store.subscribe recorder never saw running === id
+  // forgetLevelEditor(id) afterwards
+});
+test('an edit committed after the last save counts as unsaved', async t => { /* qc.manual_edits.landmarks, hasCommittedEdits case */ });
+test('a discarded, never-saved film with no annotation file runs', async t => {
+  // no labelFile; qc.manual_edits.landmarks true; study geometry equals the sidecar's (predictionFacts) -> { ok: true }
+});
+test('a renumbered hidden head does not take the blame for a moved model head', async t => {
+  // reviewed film; record FH1 hidden (annotator), FH2 segmented [305,500,40]; response [[300,500,40],[99,499,40]]
+  // -> the hidden head moves to FH2, the visible model head to FH1; moved ['FH1']; the line names Head 1
+});
+test('a cervical re-run keeps an unmoved mark', async t => {
+  // reviewed cervical study (C2..C7, C7 with no centroid) and the same response geometry -> review 'kept'
+});
+test('a run clears an old review_moved line', async t => {
+  // unreviewed study with qc.review_moved { by: 'rerun', codes: ['L3'] }; any response -> store qc has no review_moved
+});
+test('kept counts only the hand levels the film shows', async t => {
+  // lumbar record: L4 edited plus C2..C7 not_visible/annotator (a toggled cervical group) -> outcome.kept === 1
+});
+test('after a swapped re-run the editor reads both heads as segmented', async t => {
+  // study and record with both heads untouched, plus a hand L4; response lists the two circles in the other order
+  // -> after the run, setState({ openId: id, screen: 'analysis' }); await enterLevelEditor(id); both FH levels
+  //    derive 'segmented' (levelState against the snapshot the run stored); then forgetLevelEditor(id)
+});
+test('a run asked for during an import is refused', async t => {
+  // flagsBusy 'import' -> { skipped: true, reason: 'wait for the import to finish' }; predict not called
+});
+test('a read that rejects never makes segmentStudy reject', async t => {
+  // readLabelRecord rejects -> { skipped: true, reason: 'its annotation file is damaged' };
+  // predictionFacts rejects with manual_edits.landmarks -> the run goes on with oldModel null
+});
+test('a moved untouched level unreviews the film with the run reason', async t => {
+  // reviewed; response L3 shifted 5 px -> reviewedAt null; qc.review_moved deepEqual { by: 'rerun', codes: ['L3'] };
+  // outcome.review 'lost', outcome.moved ['L3']
+});
+test('hand points outside the new image refuse the run before anything is written', async t => {
+  // record image width_px 401 -> { skipped: true, reason: 'its hand levels fall outside the new image' };
+  // savePrediction and saveLabelRecord not called; geometry unchanged; running null
+});
+test('the rewrite is skipped with a warning when the file changed during the run', async t => {
+  // second readLabelRecord gives saved_at 'T1' -> outcome.recordWarning === 'it changed during the run';
+  // store still has the merged geometry
+});
+test('the interactive run says what happened', async t => {
+  // getState().toast === 'Re-ran segmentation. Your 1 hand-edited level was kept; the film stays reviewed.'
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/hand-work-run.test.js`. Expected: FAIL.
+- [ ] **Step 3: Implement** the steps above, `imageFacts`, `storedImageFacts` and the viewer guard.
+- [ ] **Step 4: Run the run-core suites.** Run: `node --test test/hand-work-run.test.js test/ensure-film.test.js test/failure-run.test.js test/analysis.test.js test/level-editor-wiring.test.js`. Expected: PASS, with `ensure-film.test.js:244`'s `{ ok: true }` unchanged.
+- [ ] **Step 5: Commit** with the message `feat: re-runs keep hand work, keep an unmoved review mark and rewrite the annotation file`.
+
+---
+
+### Task 7: The batch — Re-segment mode and the run texts
+
+**Files:**
+- Modify: `renderer/data/batch.js`, `renderer/batch.js`
+- Test: `test/batch.test.js` (every existing test must pass unchanged)
+
+**Interfaces:**
+- Consumes: Task 6's outcomes.
+- Produces (`renderer/data/batch.js`):
+  - `COUNTING_TEXT = 'Counting hand-edited films…'`
+  - `planResegment({ visible, selected, running }) -> { ids, label, title, enabled }`
+  - `newResegmentBatch(ids) -> { ...newBatch(ids), mode: 'resegment' }`
+  - `advance(batch, outcome)` also folds the new fields, each added to the batch lazily, only when it first occurs:
+    - `unsaved` (a list of `{ id, name }`) and `notRun` (a list of `{ id, name, reason }`), each also counted in
+      `skipped`;
+    - `recordWarnings` (a list of `{ id, name, reason }`);
+    - `reviewKept` and `reviewLost` (counts).
+  - `batchMessage(batch)` (Segment mode) appends, only when present:
+    - ` · N skipped with unsaved edits: a, b`
+    - ` · N not run: a (reason)`
+    - ` · N annotation file(s) not updated: a (reason)`
+
+    The `skipped (deleted, or segmented meanwhile)` clause counts `skipped − cancelled − unsaved − notRun`.
+  - `resegmentMessage(batch) -> string`
+  - `resegmentPromptText({ total, handFilms, unsaved, damaged }) -> string`
+  - `rerunToastText({ kept = 0, review, moved = [], recordWarning }) -> string|null`
+  - `createBatchDriver(...).startBatch(ids, { mode = 'segment' } = {})`. In `'resegment'` mode it starts from
+    `newResegmentBatch`, drops only the `study.measurements != null` skip (the deleted and reused-id skip stays), and
+    closes with `resegmentMessage`.
+- Produces (`renderer/batch.js`): `startResegment(ids)`, which is `driver.startBatch(ids, { mode: 'resegment' })`.
+
+**Texts (pinned by this plan).** The lists with reasons (`notRun`, `recordWarnings`) use today's `names()`
+(`batch.js:98-101`: `name (reason)`, five, then `, …`). The unsaved list has no reasons, so it uses a new
+`plainNames(list)`: the same cap and ellipsis, names only.
+- `planResegment`:
+  - ids are the ticked (`selectedVisible`), visible, real rows with `inferenceView(view)` and no `regionRunReason`.
+    There is no all-visible fallback.
+  - label: `Re-segment ${ids.length} selected`; with nothing ticked, `Re-segment selected`, disabled, titled
+    `Tick the studies to re-segment`.
+  - running: disabled, titled `WAIT_FOR_RUN`.
+  - excluded unsupported views: titled `${n} unsupported ${view|views} excluded — choose a lateral view`. This title
+    does not disable the button.
+- `resegmentMessage`:
+  - It opens with `Re-segmented ${ok} of ${total} ${film|films}${stopped ? ', then stopped' : ''}.`, where
+    `ok = done − failed − skipped`.
+  - Then, in this order and each only when nonzero:
+    - ` · ${k} kept ${its|their} review mark`
+    - ` · ${l} back in To Review`
+    - ` · ${u} skipped with unsaved edits: names`
+    - ` · ${n} not re-run: name (reason)`
+    - today's failed, warnings and cancelled clauses
+    - ` · ${n} skipped (deleted meanwhile)`
+    - the record-warnings clause
+- `resegmentPromptText`, as one line:
+  - `Re-segment ${total} ${film|films} with the current models?`
+  - then, when `handFilms > 0`, ` Your hand-edited levels on ${h} ${film|films} are kept.`
+  - then ` Films stay reviewed unless the model moves a level you didn't edit.`
+  - then, when `unsaved > 0`, ` ${u} ${film|films} with unsaved edits will be skipped.`
+  - then, when `damaged > 0`, ` ${d} ${film's|films'} annotation ${file is|files are} damaged and will be skipped.`
+- `rerunToastText` returns null when `kept === 0` and `review` is undefined and there is no `recordWarning`.
+  Otherwise it builds `Re-ran segmentation.` then:
+  - with `kept > 0`: ` Your ${kept} hand-edited ${level was|levels were} kept` followed by
+    `; the film stays reviewed.` (review `kept`), `; ${moved.join(', ')} moved, so the film is back in To Review.`
+    (review `lost`), or `.` (not reviewed);
+  - with `kept === 0`: ` The film stays reviewed.` or ` ${moved.join(', ')} moved, so the film is back in To Review.`;
+  - and with a `recordWarning` (a bare reason), ` The annotation file was not updated: ${recordWarning}.` appended.
+
+  It never starts with `Could not`.
+
+- [ ] **Step 1: Write the failing tests** (append to `test/batch.test.js`)
+
+```js
+// batch.test.js has film, segmented and demo (:9-17); add beside them:
+// const seg = id => segmented(id); const unseg = id => film(id); const ap = id => film(id, { view: 'AP' });
+test('planResegment offers every ticked visible real film, segmented ones included', () => {
+  const visible = [seg('SP-1'), unseg('SP-2'), demo('SP-3'), ap('SP-4')];
+  assert.deepEqual(planResegment({ visible, selected: ['SP-1', 'SP-2', 'SP-3', 'SP-4'], running: null }),
+    { ids: ['SP-1', 'SP-2'], label: 'Re-segment 2 selected', title: '1 unsupported view excluded — choose a lateral view', enabled: true });
+});
+test('planResegment with nothing ticked is disabled and says to tick', () => {
+  assert.deepEqual(planResegment({ visible: [seg('SP-1')], selected: [], running: null }),
+    { ids: [], label: 'Re-segment selected', title: 'Tick the studies to re-segment', enabled: false });
+});
+test('a re-segment batch is today\'s batch plus its mode', () => {
+  assert.deepEqual(newResegmentBatch(['SP-1']), { ids: ['SP-1'], done: 0, failed: [], warnings: [], skipped: 0, stopping: false, mode: 'resegment' });
+});
+test('the re-segment driver runs already-segmented films and still skips a deleted one', async () => { /* harness from :199-226 */ });
+test('the re-segment driver folds unsaved turns and names them', async () => {
+  // segment resolves { skipped: true, unsaved: true } for SP-2; others { ok: true, review: 'kept' } / { ok: true, review: 'lost', moved: ['L3'] }
+  // toast === 'Re-segmented 2 of 3 films. · 1 kept its review mark · 1 back in To Review · 1 skipped with unsaved edits: SP-2'
+});
+test('Stop ends a re-segment batch after the film in flight', async () => { /* ', then stopped' */ });
+test('batchMessage names unsaved and not-run films only when present', () => {
+  // a Segment batch with notRun [{ name: 'a.dcm', reason: 'its annotation file is damaged' }]
+  // -> 'Segmented 0 of 1 film. · 1 not run: a.dcm (its annotation file is damaged)'
+});
+test('resegmentPromptText', () => {
+  assert.equal(resegmentPromptText({ total: 40, handFilms: 15, unsaved: 2, damaged: 0 }),
+    'Re-segment 40 films with the current models? Your hand-edited levels on 15 films are kept. Films stay reviewed unless the model moves a level you didn\'t edit. 2 films with unsaved edits will be skipped.');
+  assert.equal(resegmentPromptText({ total: 1, handFilms: 0, unsaved: 0, damaged: 1 }),
+    'Re-segment 1 film with the current models? Films stay reviewed unless the model moves a level you didn\'t edit. 1 film\'s annotation file is damaged and will be skipped.');
+});
+test('rerunToastText', () => {
+  assert.equal(rerunToastText({ kept: 2, review: 'kept' }), 'Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.');
+  assert.equal(rerunToastText({ kept: 1, review: 'lost', moved: ['L3'] }), 'Re-ran segmentation. Your 1 hand-edited level was kept; L3 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0, review: 'lost', moved: ['L3', 'L4'] }), 'Re-ran segmentation. L3, L4 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0 }), null);
+  assert.equal(rerunToastText({ kept: 1, recordWarning: 'it changed during the run' }),
+    'Re-ran segmentation. Your 1 hand-edited level was kept. The annotation file was not updated: it changed during the run.');
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/batch.test.js`. Expected: FAIL (the new tests only).
+- [ ] **Step 3: Implement.** `data/batch.js` must not import `data/status.js`: `status.js` imports `isQueued` from it, and the import would form a cycle.
+- [ ] **Step 4: Run and see them pass.** Run: `node --test test/batch.test.js test/find.test.js test/status.test.js`. Expected: PASS, every old pin included.
+- [ ] **Step 5: Commit** with the message `feat: Re-segment batch mode, its planner and texts; run outcomes folded into batches`.
+
+---
+
+### Task 8: The Re-segment button and confirm on the Find tab
+
+**Files:**
+- Modify: `renderer/screens/studies.js`, `styles/screens/studies.css` (only if the prompt needs a wrap rule)
+
+**Interfaces:**
+- Consumes: Task 7's `planResegment`, `resegmentPromptText` and `COUNTING_TEXT`; `startResegment` from
+  `renderer/batch.js`; Task 4's `readLabelRecord` and `predictionFacts`; Task 3's `hasUnsavedEdits`; Task 2's
+  `recordProblem` and `handLevels`; Task 5's `editorHoldsEdits`; viewer.js's `getPrediction`.
+- Produces: module state `confirmingResegment = null | { ids, phase: 'counting' | 'ready', counts?, token }` and
+  `[data-find-key]` keys:
+  - `resegment`: the button. It sits inside `div.param-export-group`, after the Segment button and before its note,
+    so smoke section 21's bar-key list keeps passing.
+  - `resegment-prompt`, `resegment-confirm` and `resegment-cancel`.
+
+**Behaviour (design §3, §4.7):**
+- Click: `confirmingResegment = { ids: plan.ids, phase: 'counting', token: ++resegmentToken }`, then refresh.
+- For each id, the count reads, with the same reads the run core makes (a rejected read is `damaged` or null, so
+  the prompt can never stay on `COUNTING_TEXT`):
+  - damaged: the `labelFile` read is damaged, or `recordProblem` is non-null;
+  - unsaved (not damaged): `hasUnsavedEdits` with the unsaved reads (Task 3), exactly as the batch will apply it;
+  - hand films: the read is `ok` and `handShown` (with the film's own region and the film as carrier) is non-empty.
+
+  When the count ends, a token or a state that no longer matches is thrown away.
+- Phase `counting` shows `COUNTING_TEXT` and Cancel. Phase `ready` shows `resegmentPromptText(counts)`,
+  `Re-segment` and Cancel.
+- `Re-segment` re-checks, at the click, `live.running || live.batch || importing || live.flagsBusy ||
+  live.deletingStudies` and
+  refuses silently when any holds; otherwise it calls `startResegment(ids)`. It does not use `barBlocked`: a session
+  with persistence off may re-segment, as it may segment.
+- The confirm state is reset everywhere `confirmingRegion` is reset (the readers listed them: `:652`, `:834`,
+  `:939`, `:950`, `:968`, `:973`, `:1120`, `:1144`, `:1549`, the Escape and Cancel, and `update()`'s withdrawal at
+  `:1791`). It is withdrawn when the ticked visible set changes from `ids`, and closed with the bulk-flags panel.
+- It goes in `update()`'s repaint key BEFORE `bulkFlags` (the key's tail positions are rewritten in place at
+  `:1922`, `:1929`).
+- The focus fallback map (`:1902`) gains `resegment: 'stop'`, and `stop` falls back to `segment`.
+
+- [ ] **Step 1: Implement** the button, the prompt and the counting.
+- [ ] **Step 2: Run the unit suite.** Run: `node --test test/*.test.js`. Expected: PASS. `test/studies.test.js` imports studies.js under node, so nothing new may touch `document` at import time.
+- [ ] **Step 3: Check by hand, on a scratch profile with synthetic films.** This check is DOM-only; Task 11's smoke pins it.
+  1. Tick 2 segmented films and 1 unsegmented film. Expect the button to read `Re-segment 3 selected`.
+  2. Click it. The prompt reads `COUNTING_TEXT`, then the counts line.
+  3. Cancel restores the bar.
+  4. Unticking a film while the prompt is up withdraws it.
+- [ ] **Step 4: Commit** with the message `feat: Re-segment N selected on the Find tab, with a counting confirm`.
+
+---
+
+### Task 9: The import planner merges matched films
+
+**Files:**
+- Modify: `renderer/data/hand-merge.js` (`combineHand`, `mergeComment`), `renderer/data/bundle.js`
+- Test: `test/hand-merge.test.js`, `test/bundle.test.js` (update the tests listed below; the rest must pass unchanged)
+
+**Interfaces:**
+- Consumes: Tasks 1–4 (`entry.model`, the `prediction-facts` shape, `hasModelResult`).
+- Produces:
+  - `combineHand({ local, bundle, choice, localSavedAt, bundleSavedAt, basePool = [], localStudy = null, bundleStudy =
+    null }) -> { hand, from, conflicts }`. `basePool` is the base's `femoral_circles`; `localStudy` and `bundleStudy`
+    are the two sides' study geometries (P13 finds a hidden head's femur with them).
+    - `hand` is shaped like `handLevels`; `from` is `{ [code]: 'local' | 'bundle' }`; `conflicts` is the codes that
+      were settled by the choice.
+    - Non-head codes: a code that is hand work on one side takes that side's level. On both sides, a code whose
+      visibility or geometry differs (`sameGeometry` with 1e-6) is a conflict. `choice` settles it: `'library'` takes
+      local (P21), `'bundle'` the bundle's, and `'newer'` the side with the later parseable `saved_at`, local on a tie (P15).
+    - Heads pair per P13.
+  - `mergeComment({ local, bundle, localSavedAt, bundleSavedAt }) -> string|null`. The bundle's when the local one is
+    null or blank; else the newer (P15).
+  - `DEFAULT_IMPORT_OPTIONS = { levels: true, marks: true, comments: true, flags: true, models: false, conflict: 'newer' }`
+  - `planImport({ bundle, studies, localHashes, localRecords, localFacts, unsaved, options = DEFAULT_IMPORT_OPTIONS })
+    -> { add, merge, flag, skip, actions, conflicts, bundleLevelsRefused }`. `bundleLevelsRefused` is a list of
+    `{ name, reason }` over every matched film whose bundle levels were refused (step 3), whatever it ended as (merge,
+    flags only or already in the library), so HW25's "it is named" holds. `nothingToImportMessage` (`bundle.js:428`)
+    appends the same clause.
+    - `localRecords` is `{ [id]: { status: 'ok', record } | { status: 'missing' } | { status: 'damaged' } }`.
+    - `localFacts` is `{ [id]: prediction-facts | null }`, read for every matched local film with `hasModelResult`
+      or `qc.manual_edits.landmarks` (a result from before v1.0.10 has no `predictionId` but has a sidecar, keyed by
+      the study id). A film with no entry is treated as null.
+    - `unsaved` is a Set of ids.
+    - `conflicts` is the total number of conflicting codes.
+    - `update` is gone: a film the library holds is never replaced whole.
+  - A `merge` item, everything Task 10 needs:
+    ```
+    { id, addedAt, fileName, entry, planned /* the local study object the plan read */,
+      labelFile /* file to write, or null */, studyLabelFile, writeRecord, expect: 'present'|'missing', expectedSavedAt,
+      base: 'local'|'bundle'|'none', region, carrier, levels, model,
+      projected /* geometry to measure, or null */, fast /* { geometry, measurements, qc } or null */,
+      qcBase, femoralHand, calibration, studyPatch /* per base, step 2 */,
+      reviewedAt, markLost, reviewMoved /* { by: 'rerun'|'import', codes } | null */, comment, flags,
+      recordSavedAt, recordAppVersion, modelInfo, recordImage /* P10, or null */,
+      bundleLevelsRefused /* null | 'outside the image' | 'its annotation file is damaged' */, conflicts }
+    ```
+  - `importPromptText(plan, dir)`, `applyImport(studies, plan, placedIds, merged)` (`merged` is a Map from id to the
+    study patch Task 10 built; a merge item not in it is not applied), and
+    `importMessage({ added, merged, flagged = 0, unreviewed = 0, conflicts = 0, choice = 'newer', notMerged = [],
+    bundleLevelsRefused = [], recordsFailed = 0, skipped = [], withoutFilm = [], stoppedAt = null })`.
+
+**What `decide` does with a matched local film** (design §4.8, HW10, HW13–HW15, HW23, P16–P18, P22–P23):
+1. Skips, named (P9, P14, P22):
+   - `being edited` when `unsaved.has(id)`;
+   - `annotation file damaged` when the local record is `damaged` or `recordProblem(localRecord)` is non-null;
+   - a malformed entry and a losing duplicate (S18) behave as today.
+
+   A bundle record with a problem does not skip the film: it brings no levels (`bundleLevelsRefused: 'its annotation
+   file is damaged'`, P22), and its comment, mark and flags still follow their options.
+2. Base (HW13, P16):
+   - `'bundle'` when `options.models && entry.model`;
+   - else `'local'` when `hasModelResult(local)` and `localFacts[id]?.geometry` is there;
+   - else `'bundle'` when `entry.model`;
+   - else, when `hasModelResult(local)` (its sidecar unreadable) and either side has a hand level the film would show,
+     skip it as `its saved segmentation is missing`;
+   - else `'none'`.
+
+   Per base:
+
+   | Base | `base` given to `mergeLevels` | carrier | region | `qcBase` | `studyPatch` (P18) |
+   |---|---|---|---|---|---|
+   | `'local'` | `localFacts[id].geometry` (the sidecar, never `local.geometry`) | `local` | `studyRegion(local)` | `local.qc` | `{}` |
+   | `'bundle'` | `entry.model.geometry` | `{ ...local, geometry: entry.model.geometry, predictionId: entry.model.predictionId, qc: entry.model.qc, region: entry.study.region, view, anteriorSide: entry.study.anteriorSide }` | `studyRegion(carrier)` | `entry.model.qc` | `{ predictionId: entry.model.predictionId, region: entry.study.region, anteriorSide: entry.study.anteriorSide, thumbnail: entry.study.thumbnail, processingError: null, processingErrorAt: null }`, plus `view: entry.study.view` when the bundle names it |
+   | `'none'` | null | `{ ...local, predictionId: null, qc: qcBase, geometry: isHandPlaced(local) ? local.geometry : null }`, so it reads as placed by hand and carries no stale image keys | `requestedRegion(local)` when it is not `'auto'`, else `projectionRegion({ region: 'auto', levels: hand }, carrier)` with the combined hand levels (step 3) | `local.qc` without `models` and `model_versions` | `{ processingError: null, processingErrorAt: null, predictionId: null }` when something is projected, else `{}` |
+
+   Every base adds `calibration: entry.study.calibration` to `studyPatch` when step 5 places the bundle's reference.
+   The `'none'` row makes the film read as placed by hand (`isHandPlaced`), shown from its decoded original.
+3. Hand levels:
+   - local: `handLevels(localRecord)` (when the read is `ok`);
+   - bundle: `handLevels(entry.record)` when `options.levels`, the bundle has a record and `recordProblem` is null,
+     else `{}`.
+   - The frame guard (HW25) runs only for a side with a hand level the film would show (`handShown` with the base's
+     carrier and region), against the base image: `localFacts[id].width/height` for a local base,
+     `entry.model.width/height` for a bundle base. With no base it always passes. Each side is checked against its own
+     record's `image.width_px/height_px`.
+   - A refused bundle side brings no levels (`bundleLevelsRefused: 'outside the image'`). A refused local side skips
+     the film as `hand levels outside the image` (P3).
+   - Then `combineHand` with `options.conflict`, the base's circles, `local.geometry` and `entry.study.geometry` (P13
+     for heads).
+4. `mergeLevels({ base, region, hand, previous })`, `handShown` and `projectMerged`, each with the `hand` that
+   `mergeLevels` returns (re-keyed heads). `previous` (heads only, P23) is `entry.study.geometry` when at least one
+   hand head was combined and all of them came from the bundle; `local.geometry` when at least one came from the local
+   side; with no hand head, the study that goes with the base's stored result (`local.geometry` for `'local'` and
+   `'none'`, `entry.study.geometry` for `'bundle'`).
+   - When `handShown` is empty, there is no measure: `fast` is `{ geometry, measurements, qc }` of the local study for
+     `'local'` and `'none'`, and of `entry.model` for `'bundle'`.
+   - Otherwise `projected` is set.
+5. Calibration (HW14): place the bundle's reference (`action.calibration = 'calibration.json'`) only when
+   `entry.has.calibration` and the local calibration's status is neither `corrected` nor `cleared`. The merge item's
+   `calibration` (what the measuring call uses) is `entry.study.calibration` then, else `local.calibration`.
+6. Marks (HW10). Each side's test is `reviewMoves` against the merged geometry (`projected`, or `fast.geometry`), with
+   `afterRegion: region`:
+   - Each side's codes are taken from `from`, with head codes mapped through `mergeLevels`' `rekey`.
+   - Local side, when `isReviewed(local)`: `before: local.geometry`, `beforeRegion: studyRegion(local)`, `exclude`:
+     the codes shown from the local side, `handHeads`: the circles of the local side's shown hand heads.
+   - Bundle side, when `options.marks && isReviewed(entry.study)`: `before: entry.study.geometry`, `beforeRegion:
+     studyRegion(entry.study)`, `exclude` and `handHeads` from the bundle side.
+
+   Then:
+   - `reviewedAt` is the later surviving mark's date, else null.
+   - When a tested mark failed and none survived: `markLost: true` and `reviewMoved = { by: 'import', codes }`, the
+     union of the failed sides' codes.
+   - When the film ends reviewed: `reviewMoved` is null, and the qc it ends with has no `review_moved` (HW11).
+   - When it ends unreviewed with no mark lost: `reviewMoved` is `qcBase.review_moved ?? null` (for `'local'`, the line
+     the film already carried).
+7. Other item fields: `fileName` is the local study's; `femoralHand` is whether the returned `hand` shows a head
+   (as Task 6's `manual_edits.femoral`); `modelInfo` is `{ name: qcBase?.models?.vertebrae ?? 'none', version:
+   qcBase?.model_versions?.vertebrae ?? 'unknown' }`; `recordImage` (base `'none'` only, P10) comes from the `image` block
+   of the record whose hand levels were taken, the local one on a tie, mapped to what `toLabelRecord` takes: `{ file:
+   image?.file ?? local.fileName, sha256: image?.sha256 ?? null, width: image?.width_px ?? null, height:
+   image?.height_px ?? null }` (a record without an `image` block must not throw); `planned` is the local study object itself.
+   The carrier's `view` for a bundle base is the bundle study's view when the bundle names one, else the local
+   study's.
+   Comment: `mergeComment` when `options.comments`, else the local comment. Flags: merged as today when
+   `options.flags`, else the local flags.
+8. Record (HW23, P17):
+   - `writeRecord` is true when either side has a usable record (local `ok`, or a bundle record without a problem).
+   - `studyLabelFile` is `local.labelFile ?? null`: what `replaceLabelRecord` expects the study to name.
+   - `labelFile` (the file to write) is `local.labelFile` when it names one, else a fresh `labelFileName` (taken, as
+     today) when `writeRecord`, else null.
+   - `expect` is `'present'` when the local read is `ok`, else `'missing'`. `expectedSavedAt` is the local record's
+     `saved_at ?? null` under `'present'`.
+   - `recordSavedAt` and `recordAppVersion`: with no local record, the bundle record's, always. With both, the later
+     record's when the bundle contributed (a hand level taken, its comment taken, its mark surviving, or a bundle
+     base), else the local record's.
+9. Classification:
+   - The film is unchanged when all of these hold:
+     - the merged geometry equals the local study's levels (`reviewMoves` with tolerance 1e-6 and no exclusions is
+       empty, and the region is the same);
+     - the local record already holds every combined hand level: other codes exactly, by code; heads as a set, each
+       combined hand head matching one local record head of the same visibility and, when shown, the same circle
+       within 1e-6, with the counts equal (a head's number may have changed);
+     - the comment, `reviewedAt`, `reviewMoved` and flags all equal the local ones;
+     - the base is not the bundle, or the local study already carries `entry.model.predictionId` (so a repeat import
+       with "Model results from the bundle" ticked is a no-op too).
+
+     An unchanged film is skipped as `already in the library` (HW15).
+   - When only the flags differ, the film goes in `flag` (today's FL22 path: no files, no measure).
+   - Otherwise it goes in `merge`.
+   - A merge's action is written out whole: `{ kind: 'update', dir: entry.dir, id, prediction: base === 'bundle' ?
+     'prediction.json' : null, deleteLocalPrediction: false, label: null, calibration: placesCalibration ?
+     'calibration.json' : null }`, emitted only when `prediction` or `calibration` is non-null. `placement()` stays
+     for adds only: it copies the bundle's sidecar whenever the entry has one, whatever the base. A missing `dir` or
+     `id`, or another `kind`, stops every later action with `Invalid import action.` (`bundle-io.js:357-366`).
+
+**The prompt (P8), exact:**
+- `Import from ${lastSegment(dir)}: ` followed by the clauses below, each only when its count is nonzero, joined with
+  ` · `:
+  - `${m} to merge`, with ` (${c} ${conflict|conflicts})` when `c > 0`
+  - `${f} flags only`
+  - `${a} to add`
+  - `${s} to skip`
+- Then `.`. Then, when `a > 0`, ` The films stay in this folder, so keep it where it is.`
+
+The released planner gave 384 / 94 for the owner's bundle. The new planner's counts come from Task 12 step 2
+(P24); they can differ.
+
+**The toast, exact:** `importMessage` keeps today's structure, with `updated N` renamed `merged N`. After the skipped
+clause, it appends, each only when nonzero:
+- ` · ${u} back in To Review`
+- ` · ${c} ${conflict|conflicts} settled: kept ${newer → 'the newer level' | library → "this library's" | bundle → "the bundle's"}`
+- ` · ${n} not merged: name (reason)` (five names, then `, …`)
+- ` · ${n} without the bundle's levels: name (reason)`, the reason being `outside the image` or `its annotation file
+  is damaged` (P22)
+
+Then come today's without-film, records-failed and stopped-at clauses.
+
+**Tests to update in `test/bundle.test.js`:** `:504-514`, `:516-543`, `:545-556` (S42 becomes damaged), `:558-569`,
+`:571-590`, `:592-621`, `:623-631`, `:633-665`, `:675-715`, `:717-735`, `:764-797`, `:809-812`, `:844-966`,
+`:970-980` (ruling P8), `:982-1037`, `:1061-1101`, `:1103-1172`, `:1174-1199`. Each keeps its intent, rewritten for
+merge items. `localRecord(...)` (`:291`) becomes `{ status: 'ok', record }`.
+
+- [ ] **Step 1: Write the failing tests** (the new ones; then rewrite the listed ones)
+
+```js
+test('the base is the bundle\'s only when asked, else this library\'s, else the bundle\'s, else none', () => {
+  // four local states x options.models: has a result / failed (processingError) / unsegmented / hand-placed
+  // -> merge[0].base as the table in HW13; bundle base -> one action with prediction 'prediction.json', label null
+});
+test('a hand level on one side only is taken from that side', () => { /* local L4, bundle L2 -> both, from map */ });
+test('a level edited on both sides is settled by the choice', () => {
+  for (const [conflict, want] of [['newer', 'bundle'], ['library', 'local'], ['bundle', 'bundle']]) { /* bundle saved later */ }
+  // plan.conflicts === 1 and importPromptText shows ' (1 conflict)'
+});
+test('the bundle comment comes in when the local film has none, else the newer wins', () => {});
+test('a reviewed-only bundle film whose levels the new model moved lands in To Review with the import reason', () => {
+  // local unreviewed, no record; bundle reviewed, record with no hand levels; bundle study geometry L3 5 px off local
+  // -> merge[0].reviewedAt null, markLost true, reviewMoved deepEqual { by: 'import', codes: ['L3'] },
+  //    expect 'missing', recordSavedAt === entry.record.saved_at, recordAppVersion === entry.record.app_version
+});
+test('either surviving mark keeps the film reviewed, dated by the later', () => {});
+test('a bundle whose hand levels fall outside the base image brings only its comment and flags', () => {
+  // entry.record image width_px 401 vs localFacts width 400 -> bundleLevelsRefused 'outside the image'; levels equal local's; comment taken
+});
+test('a shorter local image with every hand point inside is accepted', () => {});
+test('local hand levels outside the base image skip the film', () => { /* skip reason 'hand levels outside the image' */ });
+test('the bundle calibration is placed only over a film with no reviewed reference', () => {
+  // local base, entry with a sidecar and a calibration, local calibration automatic -> action { kind: 'update', dir,
+  // id, prediction: null, deleteLocalPrediction: false, label: null, calibration: 'calibration.json' };
+  // the local calibration corrected -> no action
+});
+test('a stored result that is not the study\'s own is never merged over', () => {
+  // local predictionId 'p-old', localFacts null (importBundleFrom dropped facts whose predictionId differs), entry.model
+  // present, Model results unticked -> base 'bundle'; studyPatch.predictionId is the bundle's
+});
+test('a renumbered hidden head: the same bundle twice is already in the library', () => {
+  // no local record; local stored result [[301,500,40],[99,499,40]]; bundle record FH1 not_visible (annotator), FH2
+  // segmented, L4 edited; bundle study [[300,500,40]]. First plan: the written record has FH1 [301,500] segmented and
+  // FH2 hidden. Apply it and plan again -> skip ['already in the library']; femoral_circles never empty
+});
+test('hidden heads on both sides with different numbers are one hidden head', () => {
+  // local record FH2 hidden, bundle FH1 hidden, both studies showing only [300,500,40] -> one hidden head, 0 conflicts
+});
+test('a head hidden on one side and edited on the other, same femur, is one conflict', () => {
+  // local FH2 hidden (local study shows only [100,500,40]); bundle FH1 edited at [300,500,40] -> 1 conflict; the
+  // [100,500] model head stays visible whatever the choice
+});
+test('unsaved and damaged films are skipped and named', () => { /* 'being edited', 'annotation file damaged' */ });
+test('the same bundle twice in a row is already in the library', () => {
+  // plan, then build the library and local record the first import leaves (apply the merge item's levels, comment,
+  // mark and flags; record = mergedRecord(...)), plan again -> skip ['already in the library'], merge []
+});
+test('the same bundle twice with Model results ticked is already in the library', () => {
+  // as above with options.models true: after the first import's patch (predictionId = entry.model.predictionId) and
+  // localFacts = the placed bundle sidecar's facts, the second plan skips ['already in the library'], no action
+});
+test('the same bundle twice over a film whose local run failed is already in the library', () => {
+  // local processingError set, no localFacts; entry.model present -> base 'bundle'; apply the patch; second plan
+  // with localFacts = the bundle sidecar's facts -> skip ['already in the library']
+});
+test('a local base merges over the stored result, never over the study geometry', () => {
+  // local.geometry L4 = the hand position (the study shows the edit); localFacts[id].geometry L4 = the model's;
+  // local record has L4 edited -> merge[0].model.L4 deepEquals levelsFromGeometry(localFacts[id].geometry).L4, and
+  // mergedRecord gives L4 'edited' with model_corners from the stored result (P16)
+});
+test('a film whose stored result cannot be read takes the bundle\'s, else is skipped, else has no base', () => {
+  // hasModelResult(local), localFacts[id] null, entry.model present -> base 'bundle';
+  // the same without entry.model and a shown hand level -> skip ['its saved segmentation is missing'];
+  // qc.models set, no predictionId, localFacts present -> base 'local'
+});
+test('each base writes the study patch its table row gives', () => {
+  // bundle: predictionMatchesStudy({ ...local, ...patch, geometry: fast.geometry, measurements: fast.measurements },
+  //   { prediction_id: entry.model.predictionId, geometry: entry.model.geometry, measurements: entry.model.measurements })
+  //   is true and deriveStatus is not 'fail' over a failed local film;
+  // none (projected): isHandPlaced(patched) true, hasStoredImage(patched) false, predictionId null
+});
+test('a none base over a failed lumbar film with cervical bundle hand levels projects as cervical', () => {
+  // local region auto, processingError set, predictionId and qc.models from an older lumbar run, no localFacts;
+  // bundle hand C3–C5 and no sidecar -> base 'none'; the projected levels show C3–C5 (handShown counts them)
+});
+test('a bundle file with a problem brings no levels but its comment and flags still come', () => {
+  // entry.record with levels.L2.corners = { sa: [1, 1] } (Task 2's broken fixture) -> bundleLevelsRefused
+  // 'its annotation file is damaged'; local levels unchanged; the bundle comment is taken; with no local record
+  // writeRecord is false; plan.bundleLevelsRefused names the film
+});
+test('a refused bundle is named even when the film ends flags only', () => {
+  // the frame guard refuses the bundle levels and only the flags differ -> flag [id]; plan.bundleLevelsRefused has it
+});
+test('hand heads from both sides: a hidden head and an edited one are one conflict', () => {
+  // local FH1 hidden (annotator), bundle FH1 edited at the same place -> conflicts 1; 'library' keeps it hidden,
+  // 'bundle' gives the circle; from.FH1 names the side
+});
+test('hand heads from both sides: more than two come in, the losing one is dropped and counted', () => {
+  // local FH1 hidden, local FH2 edited at [300,500,40]; bundle FH2 edited at [100,500,40] (outside both radii);
+  // 'newer' with equal saved_at -> hand keeps local FH1 (hidden) and FH2; the bundle head is in conflicts;
+  // from is local for both. The bundle-newer variant keeps the bundle head plus one local head (P13)
+});
+test('a local base with no hand heads keeps its own head numbering', () => {
+  // local base, no hand heads; the bundle study lists the heads in the other order -> levels.FH1/FH2 follow the
+  // stored result's slots (previous is local.geometry)
+});
+test('a film the bundle changes only by flags is flags only', () => {});
+test('importPromptText', () => {
+  assert.equal(importPromptText({ add: [], merge: Array(384), flag: Array(94), skip: [], conflicts: 0 }, 'G:/x/478 annotated'),
+    'Import from 478 annotated: 384 to merge · 94 flags only.');
+  assert.equal(importPromptText({ add: Array(2), merge: Array(1), flag: [], skip: Array(3), conflicts: 2 }, 'b'),
+    'Import from b: 1 to merge (2 conflicts) · 2 to add · 3 to skip. The films stay in this folder, so keep it where it is.');
+});
+test('importMessage', () => {
+  assert.equal(importMessage({ added: 0, merged: 384, flagged: 94, unreviewed: 45, skipped: [] }),
+    'Imported 0 studies, merged 384, flagged 94, skipped 0 · 45 back in To Review');
+});
+```
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/bundle.test.js test/hand-merge.test.js`. Expected: FAIL.
+- [ ] **Step 3: Implement** `combineHand`, `mergeComment` and the planner. Keep `bundle.js` pure. Drop `bringsNewerRecord`; `outranks` and `findLocal` stay, with `findLocal` reading `localRecords[id]?.record?.image?.sha256`.
+- [ ] **Step 4: Run and see them pass.** Run: `node --test test/bundle.test.js test/hand-merge.test.js test/bundle-io.test.js`. Expected: PASS.
+- [ ] **Step 5: Commit** with the message `feat: import merges matched films by the hand-work rule, with options`.
+
+---
+
+### Task 10: The import confirm — measure, place, write, one state change
+
+**Files:**
+- Create: `renderer/data/import-merge.js`, `test/import-merge.test.js`
+- Modify: `renderer/screens/studies.js` (`readLocalRecords` `:1080-1101`, `importBundleFrom` `:1113-1155`, the prompt
+  `:1612-1630`, `confirmImport` `:1176-1238`)
+
+**Interfaces:**
+- Consumes: Task 9's plan and merge items; Task 1's `measureRequest` and `measuredGeometry`; Task 2's `mergedRecord`;
+  Task 3's `withReviewMoved` and `hasUnsavedEdits`; Task 5's `replaceLabelRecord` and `editorHoldsEdits`; Task 6's
+  `storedImageFacts`; `api.measure`, `readLabelRecord`, `predictionFacts`, `loadPrediction`, `savePrediction`,
+  `deletePrediction`; viewer.js's `replaceMeasured`, `getPrediction` and `forgetPrediction`.
+- Produces (`renderer/data/import-merge.js`, pure over injected dependencies):
+  - `stillPlanned(item, state, { held }) -> boolean`. The live study with `item.id` still has the planned study's
+    `addedAt`, `predictionId`, `geometry` (same reference), `qc` (same reference), `reviewedAt` and `labelFile ??
+    null`; `state.running !== item.id`; and `held` (`editorHoldsEdits(state, item.id)`) is false. A subject or
+    note typed meanwhile does not count. A film that fails it is named `changed during the import` (P19).
+  - `mergedQc(item, qc) -> qc`: `{ ...qc, review_moved: item.reviewMoved }` when `item.reviewMoved` is set (the line is
+    written as the planner built it: `by: 'import'` only for a lost mark, a carried `by: 'rerun'` line stays);
+    without `review_moved` when `item.reviewedAt` is non-null; else `qc` as it is.
+  - `restoreIds(items, placedIds, applied) -> id[]`: the bundle-base merges whose action was placed and whose id is
+    not in `applied` (P20).
+  - `measureMerges(items, { measure, getState, held, onProgress }) -> Promise<{ measured: Map<id, { geometry,
+    measurements, qc }>, failed: [{ id, fileName, reason }] }>`.
+    - An item that fails `stillPlanned` is `failed` at once.
+    - An item with `fast` takes it, its qc through `mergedQc`.
+    - An item with `projected` makes one `measure(measureRequest(projected, item.calibration))`, in sequence. Its
+      geometry is `measuredGeometry(projected.region, result)`, and its qc is `mergedQc(item, { ...qcBase, coverage?,
+      manual_edits: { landmarks: true, femoral: item.femoralHand } })`.
+    - A rejection becomes `failed`, with the error's message as the reason.
+  - `writeMerges(items, measured, { imageFacts, replaceLabelRecord, getState, held, onProgress }) -> Promise<{
+    patches: Map<id, patch>, failed: [...] }>`.
+    - Before each item: `stillPlanned`, else `failed` (`changed during the import`).
+    - Each item runs inside its own `try/catch`: a throw (in `mergedRecord`, the patch, anything) makes that item
+      `failed` with the fixed reason `it could not be merged`, and the loop goes on.
+    - An item with `writeRecord` gets its image facts: `await imageFacts(id)` when the base is not `'none'` (a
+      rejection makes the item `failed` with the fixed reason `its stored result could not be read`), else
+      `item.recordImage` with no mask (P10). It builds `mergedRecord(...)`
+      with `recordSavedAt` and `recordAppVersion` and `study: { ...liveStudy, ...item.studyPatch, flags: item.flags }`
+      (so the record's view, region and flags describe the study as patched) and calls `replaceLabelRecord({ studyId: id, addedAt, file:
+      item.labelFile, studyLabelFile: item.studyLabelFile, expect: item.expect, savedAt: item.expectedSavedAt, record,
+      changed: 'changed during the import' })`. A result other than `written` makes the item `failed` with its reason.
+    - The patch is `{ ...studyPatch, geometry, measurements, qc, reviewedAt, labelComment: comment, flags }`, plus
+      `labelFile: item.labelFile` only when the record was written (P17). An item without `writeRecord` keeps the
+      study's own `labelFile`.
+- Produces (`studies.js`):
+  - `pendingImport = { dir, inputs, options, plan, studies }`. Every toggle assigns a NEW `pendingImport` object (the
+    repaint gate compares by reference).
+  - The prompt's controls (P21 pins the visible words), each built with `keyAttr: 'data-find-key'` so a redraw keeps
+    focus, and each in the focus fallback map:
+    - boxes through `checkbox()`: `import-levels` `Hand-edited levels from the bundle`, `import-marks`
+      `Review marks`, `import-comments` `Comments`, `import-flags` `Flags`, `import-models` `Model results from the
+      bundle (replace this library's)`;
+    - the line `Same level edited on both sides:` and three buttons with `aria-pressed`: `import-conflict-newer`
+      `keep the newer`, `import-conflict-library` `keep this library's`, `import-conflict-bundle` `keep the bundle's`.
+  - Each toggle re-plans with `planImport({ ...inputs, options })` and redraws. It reads nothing again.
+  - Progress: module `importProgress = null | { phase, done, total }`, a NEW object at each step, shown in the bar as
+    `Merging ${done} of ${total}…` while measuring and `Writing ${done} of ${total}…` while writing. It goes in
+    `update()`'s repaint key BEFORE `bulkFlags`, as `confirmingResegment` does (the key's last two slots are rewritten
+    in place by position).
+
+**`importBundleFrom` reads (before planning).** None of these may reject the whole import: a rejected read is
+`damaged` or null for that film only.
+- `readLocalRecords` returns whole statuses through `readLabelRecord`.
+- `localFacts[id] = await predictionFacts(id)` for every matched-candidate local film with `hasModelResult` or
+  `qc.manual_edits.landmarks`, kept only when `local.predictionId == null` or the facts' `predictionId` equals it;
+  else null. A stored result that is not the study's own (a cut-off import, a failed save) is never merged over, and a
+  re-import under either option then takes the bundle's.
+- `unsaved` = ids for which `hasUnsavedEdits` holds, with the unsaved reads (Task 3; the old model is
+  `getPrediction(id)?.geometry ?? localFacts[id]?.geometry`).
+
+**`confirmImport` order (P7, P19, P20, PB4):**
+1. Take the locks as today (`importing`, `setFlagsBusy('import')`, which also locks the Analysis screen, Task 6), then
+   `await recordWritesSettled()`. Add a `beforeunload` listener that sets `event.returnValue = ''` (Electron then
+   cancels the close) and toasts `Wait for the import to finish.`; the `finally` removes it.
+   From step 4 on, a `try/finally` settles the backups whenever step 8 was not reached (a throw): restore every
+   placed bundle-base id, discard the rest, and toast the fixed sentence `The import stopped part-way. Import the
+   bundle again to finish it.` (never an error's own message).
+2. `measureMerges(plan.merge)`. Drop the failed films' actions.
+3. `backupPredictions` over the surviving merges with a bundle base. A `failed` drops that film's action and names it
+   (`its saved segmentation could not be read`). Never show an error's own message here: it can carry a path.
+4. `importBundle({ dir, actions })` for the adds and the surviving merge actions (today's S28 lost-id rule for adds).
+   A merge film whose action was not placed is dropped and named.
+5. `writeMerges` over the merges that are still in, with `imageFacts = storedImageFacts`.
+6. `applied` = the patches that still pass `stillPlanned` one last time (one that fails is named; the Analysis lock
+   makes this unreachable in practice).
+7. `settlePredictionBackups({ restore: restoreIds(merges, placedIds, applied), discard: every other backed-up id })`.
+   A `failed` restore names the film (`its own stored result could not be put back`); the import goes on.
+8. ONE `setState({ studies: applyImport(getState().studies, plan, placedIds, applied) })`.
+9. For each applied merge: `forgetLevelEditor(id)`. When its patch changes `predictionId` (a bundle base, or a
+   `'none'` base that projected, which sets it to null), also `forgetPrediction(id)` and `releaseStudy(id)`, so no
+   old prediction snapshot or cached image outlives it. Otherwise `replaceMeasured(id, patch.geometry)`.
+10. `syncRecordFlags` for the adds, the flag films and the merged films, as today.
+11. Release the locks. Toast `importMessage(...)` with: `unreviewed` = the applied merges whose item has `markLost`
+    (HW10: a film whose bundle mark failed counts even when it was not reviewed here); `conflicts` = the sum of
+    `item.conflicts` over the applied merges; `choice` = `options.conflict`; `notMerged` = every film dropped at
+    steps 2–7, with its reason; `bundleLevelsRefused` = the plan's list (Task 9).
+
+- [ ] **Step 1: Write the failing tests** (`test/import-merge.test.js`, fake dependencies, no DOM)
+
+```js
+test('a fast item takes its fields and makes no measuring call', async () => {});
+test('a projected item is measured once with the calibration it ends up with, in order', async () => {});
+test('a failed measure names the film and places nothing for it', async () => {
+  // measure rejects for item 2 -> failed [{ id, fileName, reason: 'The bundled backend is not ready.' }]; measured lacks it
+  // (the screen then leaves its action out of importBundle: pinned in the smoke)
+});
+test('mergedQc writes the planner\'s line as it is, or drops an old one when the film ends reviewed', () => {
+  // item.reviewMoved { by: 'import', codes: ['L3'] } -> qc.review_moved equal to it;
+  // item.reviewMoved { by: 'rerun', codes: ['L3'] }, reviewedAt null -> stays by: 'rerun';
+  // item.reviewedAt 'T' with qc.review_moved -> gone
+});
+test('restoreIds puts back only the films whose patch is not applied', () => {
+  // bundle-base A placed and applied (no record on either side, writeRecord false) -> not restored;
+  // bundle-base B placed, record write skipped -> restored; local-base C not applied -> not restored (nothing was placed);
+  // bundle-base D not placed -> not restored
+});
+test('writeMerges writes each record with the expectations the plan chose and builds the patch', async () => {
+  // replaceLabelRecord called with studyLabelFile, expect, savedAt = expectedSavedAt and record.saved_at = recordSavedAt;
+  // patch.reviewedAt from item; patch.labelFile === item.labelFile
+});
+test('a merge with no record on either side keeps the study\'s own labelFile', async () => {
+  // writeRecord false -> replaceLabelRecord not called; the patch has no labelFile key
+});
+test('a record that could not be written keeps the film out of the patches and names it', async () => {
+  // replaceLabelRecord -> { result: 'failed', reason: 'its annotation file could not be written' } -> failed with that reason
+});
+test('an imageFacts rejection names the film instead of failing the import', async () => {
+  // imageFacts rejects with 'EBUSY ... C:\\Users\\x\\...' -> failed reason 'its stored result could not be read' (no path)
+});
+test('a throw while building one film\'s record fails that film only', async () => {
+  // mergedRecord throws for item 2 (a fake) -> item 2 failed 'it could not be merged'; items 1 and 3 written
+});
+test('a hand-only film whose record has no image block still merges', async () => {
+  // item.recordImage built from a record without image -> { file: fileName, sha256: null, width: null, height: null }
+});
+test('a film changed during the import is named and not written', async () => {
+  // getState gives the study with a new reviewedAt -> failed reason 'changed during the import'; replaceLabelRecord not called
+});
+test('a hand-only film takes its record image and writes no outlines', async () => { /* imageFacts not called; contours null */ });
+```
+
+The two screen rules (the backup and restore of steps 3 and 7, the `markLost` count of step 11) are DOM-side. Task 11's
+smoke pins them: `a bundle-base film whose record is not written gets its own stored result back`, and the owner's
+reviewed-only case reading `· 1 back in To Review`.
+
+- [ ] **Step 2: Run and see them fail.** Run: `node --test test/import-merge.test.js`. Expected: FAIL.
+- [ ] **Step 3: Implement** `import-merge.js` and the studies.js wiring above.
+- [ ] **Step 4: Run the unit suite.** Run: `node --test test/*.test.js`. Expected: PASS.
+- [ ] **Step 5: Commit** with the message `feat: import confirm measures, places, writes, then one state change; prompt options`.
+
+---
+
+### Task 11: Docs and smoke
+
+**Files:**
+- Modify: `docs/bundles.md`, `docs/level-editor.md`, `CLAUDE.md` (`:399-402`, `:782-783`),
+  `tools/smoke/smoke-bundle.mjs`, `tools/smoke/smoke-persist.mjs` (`:821`), `tools/smoke/README.md`
+- Create: `tools/smoke/smoke-resegment.mjs`
+
+**Docs (design §10, trap 14, and the readers' additions):**
+- `docs/bundles.md`:
+  - Rewrite B4 (`:161-170`), "there is no merge" (`:172-178`), S18 (`:180-182`), S42 (`:184-186`, now P14), the
+    newer-annotation lines (`:196-198`, `:232-233`) and the S38 resume text (`:128-133`), to the merge rule: base
+    (HW13), hand levels from both sides, options, conflicts, marks (HW10), comments, flags, frame guard, calibration
+    (HW14), no-op on repeat (HW15).
+  - Replace the prompt and toast samples (`:88-95`, `:117-133`) with Task 9's texts and Task 10's labels (P21).
+  - Add the two limits P20 names: a film left `not merged` keeps the bundle's calibration reference when HW14 placed
+    one (its next run or re-import uses it); an import cut off between placement and its state change leaves those
+    films FILM UNAVAILABLE until the bundle is imported again (closing the window is refused while it runs).
+- `docs/level-editor.md`:
+  - `:24`, `:33`: re-runs skip a film with unsaved edits; the toolbar title.
+  - `:406-408`: a re-run now rewrites the record.
+  - `:418-420`, `:431-434`: `saved_at` keeps its meaning, and a re-run keeps it.
+  - `:508-510`: a hand-placed film's re-run.
+  - The Verification section: name the new smoke.
+- `CLAUDE.md`:
+  - `:399-402`: T1 and T4 are projected on every region.
+  - `:782-783`: `/measure` returns `{measurements, geometry, qc}`.
+
+**Smoke.** First prepare the worktree, following memory's isolated-test recipe:
+- run `npm install --no-package-lock`, then `node node_modules/electron/install.js`;
+- copy the ONNX graphs from the installed app's bundle when its version is 1.9.1;
+- use the main checkout's `.venv/Scripts/python.exe` as `SPINE_CONTOUR_PYTHON`.
+
+Run every suite from Git Bash with a fresh `SPINE_CONTOUR_USER_DATA` under `%TEMP%`.
+- **`smoke-resegment.mjs`** (new; ids SP-9350..9359; `injectFilm` with inject-study's sample; real `/predict`):
+  1. Segment two films.
+  2. On film A, move L4 by hand through the level-editor wiring and Save edits.
+  3. Mark both films reviewed.
+  4. Tick both and click `[data-find-key="resegment"]`. The prompt reads `COUNTING_TEXT`, then
+     `Re-segment 2 films with the current models? Your hand-edited levels on 1 film are kept. Films stay reviewed
+     unless the model moves a level you didn't edit.`
+  5. Confirm and wait for `s.batch === null`. Check:
+     - A's store geometry L4 equals the hand corners;
+     - A's record on disk has the same `saved_at` and L4 `edited`;
+     - both films are still reviewed (same model, same film);
+     - the toast reads `Re-segmented 2 of 2 films. · 2 kept their review mark`.
+  6. Make a stashed editor on A, re-segment A alone, and check the toast names A under `skipped with unsaved edits`.
+  7. Write `{` into B's record (damaged), re-run B from the toolbar, and check the toast reads
+     `Could not re-run: its annotation file is damaged.` and B keeps its result.
+  8. Mark reviewed clears a `review_moved` line seeded into qc.
+  9. No console errors.
+- **`smoke-bundle.mjs`:**
+  - Phase c's import becomes a merge (comment only). Update the expected prompt and toast to Task 9's texts.
+  - The `:674-677` record check becomes "B's comment, A's levels, `saved_at` the later of the two".
+  - Add phase d:
+    - a conflict on L4 settled by `keep this library's`, then by `keep the bundle's`, on two fresh imports; the
+      prompt shows the P21 labels;
+    - the same bundle imported twice gives `Nothing to import: already in the library: …`;
+    - a reviewed-only bundle film over an unreviewed local film whose L3 sits 5 px off: the toast reads
+      `… · 1 back in To Review`, and the film shows `L3 differs from the reviewed film — check it`;
+    - `a bundle-base film whose record is not written gets its own stored result back`: tick `Model results from the
+      bundle`, let the prompt plan, then rewrite the film's annotation file on disk with a new `saved_at`, and click
+      Import. The film is named under `not merged`, its sidecar on disk carries its old `prediction_id`, and its
+      study's `predictionId` is unchanged;
+    - a film whose local run failed, with a bundle entry that has a stored result and no annotation file: after the
+      import it reads the bundle's status (not Failed, not FILM UNAVAILABLE), and its sidecar's `prediction_id` equals
+      its study's `predictionId`; no `.import-backup` file is left for it;
+    - a film opened before the import whose merge has a `'none'` base (no model result on either side, its run failed
+      over an older result): after the import RESET TO PREDICTION is disabled;
+    - a measure refused by a backend made unreachable is not needed: Task 10's unit test pins the rule.
+  - Add phase e (P19): call `setFlagsBusy('import')` from the page with a film open; the toolbar Re-run is disabled
+    and titled `Wait for the import to finish.`; Mark reviewed is disabled and its note (`reviewNote`) reads
+    `Wait for the import to finish.` (the screen clears the button's title when it is blocked, `analysis.js:1392-1398`);
+    Edit refuses with that toast; then `setFlagsBusy(null)`.
+- **`smoke-persist.mjs:821`:** `the re-run kept the review mark (HW2: same film, same model)`, so
+  `afterRerun.reviewedAt` equals the mark.
+- **README:** describe `smoke-resegment.mjs` and the changed bundle phases and texts.
+
+- [ ] **Step 1: Write the docs.** Commit with the message `docs: the merge rule for imports and re-runs; stale CLAUDE.md lines`.
+- [ ] **Step 2: Write and run the smoke suites.** Run: `node tools/smoke/smoke-resegment.mjs > tools/smoke/out/smoke-resegment.txt 2>&1`, then smoke-bundle (a, b, c, d), smoke-persist, smoke-studies, smoke-levels and smoke-region-change. Expected: every check PASS, with each count recorded in the Ledger.
+- [ ] **Step 3: Run the unit suite.** Run: `node --test test/*.test.js`. Expected: PASS, with the count recorded in the Ledger.
+- [ ] **Step 4: Commit** with the message `test: smoke for Re-segment, merged imports and the kept review mark`.
+
+---
+
+### Task 12: The owner's gate
+
+Not code. Prepare it, then hand it to the owner. Nothing is pushed.
+
+- [ ] **Step 1: Make a copy of the owner's library for testing.**
+  1. Measure `%APPDATA%\spine-contour` first and tell the owner the size.
+  2. Copy it into a scratch profile folder outside the worktree.
+  3. Unzip `478 annotated or flagged for delete_CJW_12-4-26.zip` from G: into its own new, empty folder.
+- [ ] **Step 2: Dry-run the new planner on the copy (P24).** Read-only, in the way of the earlier dry run
+  (`library-check/dry-run-import.mjs` in the session scratchpad: it takes `<renderer src> <userData> <bundle dir>`):
+  import the worktree's `renderer/data/bundle.js`, build `localRecords` with `readJsonStatus` and `localFacts` with
+  `sidecarFacts` for the matched films, and call `planImport` with the default options. Record in the Ledger, as
+  counts only (no film names): merge, flags only, add, skip by reason, conflicts, `markLost`, films with a bundle base,
+  and `bundleLevelsRefused`. These are the numbers the checklist below uses in place of 384 / 94 / 45 / 18.
+- [ ] **Step 3: Launch the worktree build on the copy** (`SPINE_CONTOUR_USER_DATA` set to the copy) and give the owner this checklist (design §9), with Step 2's numbers:
+  - Import the unzipped bundle. The prompt reads `… <merge> to merge · <flags> flags only.`
+  - Spot-check some of the hand-edited films: each keeps its hand levels, and every untouched level is the new
+    model's.
+  - The films whose bundle mark failed (`markLost`) sit in To Review, each with an `… differ from the reviewed film —
+    check them` line; the toast says `· <markLost> back in To Review`.
+  - The films the new model failed on no longer read Failed: each shows the bundle's levels, and reads Reviewed when
+    the bundle reviewed it, Needs review when it brought hand levels, else Segmented. Step 2 gives how many there are.
+  - Tick a set and Re-segment. The closing message's counts (kept, back in To Review, skipped) match what you see.
+- [ ] **Step 4: Record the owner's answer in the Ledger.** Fixes go through their own task and commit. Re-run the affected suites, then ask again.
+
+---
+
+### Task 13: The release (only on the owner's say-so)
+
+- [ ] **Step 1:** `git fetch origin --tags`. Confirm the latest tag is still `v1.9.1`; if it moved, rebase onto
+  `origin/main` and re-run Tasks 11's suites.
+- [ ] **Step 2: Bump the version to 1.10.0.**
+  - Update `package.json:3` and `renderer/data/version.js:2` together.
+  - Add a `## 1.10.0` section at the top of `CHANGELOG.md`, ending with `[Release notes](docs/releases/1.10.0.md)`.
+  - Write `docs/releases/1.10.0.md` in `docs/releases/1.9.1.md`'s layout: what changed, What is not known,
+    Verification (the counts and what was not run, and "These are software checks, not clinical validation.") and
+    Compatibility (no record or store schema change; `qc.review_moved` is new; older apps ignore it).
+  - Add a dated head paragraph to `CLAUDE.md`, and fix the stale "release PR open, not merged" wording at `CLAUDE.md:3`.
+- [ ] **Step 3:** Run `node --test test/*.test.js`. Expected: PASS, including `test/version.test.js`.
+- [ ] **Step 4: Commit.** Message: `chore: release 1.10.0`. Push the branch and open the PR only when the owner says so. There is no gh CLI here; the owner merges the PR in the browser, and that publishes.
+
+---
+
+## Ledger
+
+Rulings, counts and review notes made during execution go here, in order, each dated. The planning rulings P1–P24 are
+above.
+
+- **2026-12-12, plan review.** Three independent reviewers (design coverage, accuracy against the code, the
+  implementer's view) each had a skeptic try to refute every finding. 45 findings, 42 confirmed and 3 confirmed in
+  part; none refuted. Folded in as P16–P24 and in the tasks:
+  - two that would have lost hand work at import (the local base read from the study geometry, P16; created files
+    without `saved_at`, P17);
+  - null parts on C7 and C2 (Task 1), the C7 centroid in the unsaved test and one shared unsaved rule (Task 3);
+  - head assignment order (P23), what a merge writes per base (P18), the `markLost` count, the long confirm's lock and
+    re-checks (P19), the sidecar backup (P20), the labels (P21), a bundle file with a problem (P22), the owner's
+    real counts (P24);
+  - never-rejecting reads, the expected `labelFile`, a bare `recordWarning`, `kept`, `plainNames`, the test helpers,
+    the repaint key and focus attribute.
+- **2026-12-12, second plan review.** Two reviewers re-read the revised plan, one checking that each earlier finding
+  was resolved and one checking the tasks against each other, and a skeptic tried to refute each new item. 22 items,
+  17 confirmed and 5 in part; none refuted. Folded in:
+  - femoral heads now take the stored result's slots (P23 rewritten): the level editor reads the model's heads by
+    slot, so re-numbering them would have read both heads as edited and frozen them as hand work at the next save;
+  - the stored-result backup moved to disk in the main process, put back only for films whose patch is not applied
+    (`restoreIds`), each film's backup and restore caught on its own (P20, Tasks 4 and 10);
+  - a carried `by: 'rerun'` line stays as it is; a hand-only merge drops the old prediction snapshot and cached image;
+    a leftover file at a fresh annotation-file name is replaced; the hand-only carrier reads as placed by hand and
+    takes its region from the hand levels;
+  - the toast's sources, the planner's per-film refused list, the merge item's remaining fields;
+  - the missing tests (P16, the study patch per base, P13's heads, P22, the repeat import with models ticked), the
+    stale 384 / 94 sentence, the phase-e Mark reviewed check and the owner check's status line.
+- **2026-12-12, scoped check of the changed parts.** Two reviewers, each with a skeptic, traced the new femoral-head
+  rule and the import's backup and restore against the code. 9 items, 5 confirmed and 4 in part; none refuted. The
+  head rule held for every traced case (a swapped run, a hand head, a hidden head in either order, a far hand head, a
+  one-circle base, a bundle base). Folded in:
+  - heads from the two sides pair by femur, never by id, and the repeat-import check compares heads as a set (P13,
+    Task 9); `mergeLevels` returns `rekey`, the run recomputes `shown` after the merge, and the import maps `from`
+    through `rekey`; with no previous centres the kept circles are those farthest from the hand heads;
+  - the level editor re-keys a stale record's heads to the stored result's slots (Task 2);
+  - the confirm refuses a window close while it runs and settles the backups on a throw; a stored result that is not
+    the study's own is never merged over; each film's record build is caught on its own; fixed reasons instead of
+    error messages that can carry a path; a merge's action is written out whole;
+  - the calibration reference left on a `not merged` film is documented, not undone (P20).
+
+- **2026-12-12, final scoped check: OPEN.** 14 findings on the head pairing, the editor re-key and the confirm
+  backstop are listed in `2026-12-12-hand-work-reruns-import-open-findings.md` and are not yet folded in. The plan is
+  not ready for review until they are.
