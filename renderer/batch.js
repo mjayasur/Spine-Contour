@@ -20,3 +20,6 @@ const driver = createBatchDriver({
 
 export const startBatch = driver.startBatch;
 export const stopBatch = driver.stopBatch;
+// (Plan 2026-12-12 Task 7) The Find tab's Re-segment button: the same driver and run core, in the
+// re-segment mode (already-segmented films run; their hand work is kept by segmentStudy).
+export const startResegment = (ids) => driver.startBatch(ids, { mode: 'resegment' });
