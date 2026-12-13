@@ -14,6 +14,9 @@
  * and the bar lost its Workspace, Folder and Status dropdowns.
  * (2026-11-16, study flags spec sections 3 and 4.3) The FLAGS column: its chips, the in-row editor that copies the SUBJECT
  * editor's shape (flagsCell, beginFlagsEdit, commitFlags), and its header menu with the any / every choice.
+ * (2026-12-12, hand work through re-runs, plan Task 8; design sections 3 and 4.7) Re-segment N selected beside the
+ * segment button, and its confirm in the bar, which counts the ticked films' hand-edited, unsaved and damaged annotation
+ * files before it offers to start the batch (askToResegment, countResegment, confirmResegment).
  */
 
 import { deleteStudyBatch } from '../data/delete-studies.js';
@@ -21,13 +24,13 @@ import { el, mount } from '../dom.js';
 import { getState, setState, subscribe } from '../store.js';
 import {
   selectFile, pathForFile, deletePrediction, deleteLabelRecord, persistenceDisabledReason, chooseFolder, exportBundle,
-  readBundle, hashFilms, importBundle, loadLabelRecord,
+  readBundle, hashFilms, importBundle, loadLabelRecord, readLabelRecord, predictionFacts,
 } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { displayStatus } from '../data/status.js';
 import { failureTitle } from '../data/failure.js';
 import { inferenceView } from '../data/inference-view.js';
-import { regionKey, regionLabel } from '../data/cervical.js';
+import { regionKey, regionLabel, studyRegion } from '../data/cervical.js';
 import { defaultName, studyName, workspaceLabel, folderLabel, pathTitle, subjectLabel } from '../data/labels.js';
 import { nextId } from '../data/persistence.js';
 import { seedFields } from '../data/seeding.js';
@@ -37,7 +40,10 @@ import {
   nothingToImportMessage,
 } from '../data/bundle.js';
 import { appVersion } from '../data/label-record.js';
-import { planBatch, progressText, WAIT_FOR_BATCH, WAIT_FOR_RUN } from '../data/batch.js';
+import {
+  planBatch, progressText, WAIT_FOR_BATCH, WAIT_FOR_RUN, planResegment, resegmentPromptText, COUNTING_TEXT,
+} from '../data/batch.js';
+import { recordProblem, handLevels, handShown, hasUnsavedEdits } from '../data/hand-merge.js';
 import {
   toggleFindSort, summaryCounts, matchesQuery, findVisible, findFilterOptions, normaliseFindFilters, patchFindFilters,
   activeColumns,
@@ -52,10 +58,12 @@ import { flagChips, flagEditor, revealActiveChoice } from '../components/flag-ed
 import { checkbox } from '../components/checkbox.js';
 import { filterMenu } from '../components/filter-menu.js';
 import { statusBadge, unsupportedViewBadge } from '../components/status-badge.js';
-import { startBatch, stopBatch } from '../batch.js';
+import { startBatch, stopBatch, startResegment } from '../batch.js';
 import { setFilePayload, releaseStudy } from './analysis.js';
-import { forgetPrediction } from '../components/viewer.js';
-import { hasStashedEditor, forgetLevelEditor, syncRecordFlags, recordWritesSettled } from '../level-editor.js';
+import { forgetPrediction, getPrediction } from '../components/viewer.js';
+import {
+  hasStashedEditor, forgetLevelEditor, syncRecordFlags, recordWritesSettled, editorHoldsEdits,
+} from '../level-editor.js';
 import { mountParameters } from './parameters.js';
 import { REGION_CHOICES, planRegionChange, applyRegionChange, regionChangePrompt, regionChangeToast } from '../data/region-change.js';
 
@@ -590,6 +598,14 @@ let confirmingSelected = null;
 // The bar's pending Set region change ({ plan, region }) while its prompt is up, or null. Only a change that would
 // clear saved results asks first.
 let confirmingRegion = null;
+// (2026-12-12, plan Task 8; design sections 3 and 4.7, HW21) The bar's Re-segment confirm while it is up, or null:
+// { ids, phase: 'counting' | 'ready', counts?, token }. `ids` are the films the click captured (planResegment's),
+// `phase` is 'counting' while their annotation files are read and 'ready' once `counts` ({ total, handFilms, unsaved,
+// damaged }) are in, and `token` is the click's own number (resegmentToken), so a count that ends after its prompt was
+// withdrawn or replaced is thrown away. Replaced, never mutated, and listed in update()'s key before bulkFlags. Reset
+// wherever confirmingRegion is, and withdrawn when the ticked visible films no longer match `ids`.
+let confirmingResegment = null;
+let resegmentToken = 0;
 // The SUBJECT cell being edited in place (spec 7.2): { id, draft }, or null. `draft` is the text typed
 // so far, kept current by the input's own handler, so a rebuild mid-word re-creates the editor
 // with it. Replaced, never mutated: it is compared by reference in update()'s key. Named
@@ -649,7 +665,8 @@ subscribe((state) => {
   // closes the menu, spec 3.2). The import prompt goes too: a plan left pending while a study is opened in edit mode
   // would update it on return (its `editing` set is the click's).
   if (state.screen !== 'studies') {
-    mounted = null; confirmingId = null; confirmingSelected = null; confirmingRegion = null; editingSubject = null; editingFlags = null;
+    mounted = null; confirmingId = null; confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
+    editingSubject = null; editingFlags = null;
     flagsPopup = null; flagsPressed = null; bulkFlags = null;
     pendingImport = null; openMenu = null; menuShows = null; listenOutside(false); listenBulk(false);
     return;
@@ -831,7 +848,7 @@ function refreshTable(focusSelector) {
 // S25): its placement may be writing this study's sidecar and record.
 function askToDelete(id) {
   if (getState().deletingStudies || importing) return;
-  confirmingSelected = null; confirmingRegion = null;
+  confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
   confirmingId = id;
   refreshTable('.studies-delete-cancel');
 }
@@ -936,7 +953,7 @@ function askToSetRegion(targets, region) {
 }
 
 function applyRegion(plan, region) {
-  confirmingRegion = null;
+  confirmingRegion = null; confirmingResegment = null;
   const live = getState();
   // The prompt captured its ids; a run or batch that started since must not have its film's record changed under it.
   if (barBlocked(live)) { refreshTable(); showToast(waitTitle(live) || 'Wait for the current work to finish.'); return; }
@@ -947,8 +964,100 @@ function applyRegion(plan, region) {
 }
 
 function cancelDeleteSelected() {
-  confirmingSelected = null; confirmingRegion = null;
+  confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
   refreshTable('[data-find-key="delete"]');
+}
+
+// ---- Re-segment (2026-12-12, hand work through re-runs, plan Task 8; design sections 3 and 4.7) ---------------------
+
+// What refuses the confirm's Re-segment, re-checked at its click: a run, a batch, a bulk delete, or a bundle import or
+// export in flight (`importing` while one reads or places files, flagsBusy while either holds the flags lock).
+// startBatch itself does not refuse during an import, and every turn of a batch started then would be skipped as
+// 'wait for the import to finish'. Not barBlocked: a session whose studies are not being saved may re-segment, as it
+// may segment.
+function resegmentBlocked(live) {
+  return Boolean(live.running || live.batch || importing || live.flagsBusy || live.deletingStudies);
+}
+
+// The bar's Re-segment N selected: `ids` are planResegment's, captured at the click. The prompt takes the bar's place
+// at once, reading COUNTING_TEXT, while countResegment reads the films' annotation files; focus lands on its Cancel.
+// Refused silently while an import or export holds the flags lock (the button is disabled then too).
+function askToResegment(ids) {
+  if (importing || getState().flagsBusy || !Array.isArray(ids) || ids.length === 0) return;
+  confirmingId = null; confirmingSelected = null; confirmingRegion = null;
+  const token = ++resegmentToken;
+  confirmingResegment = { ids, phase: 'counting', token };
+  refreshTable('[data-find-key="resegment-cancel"]');
+  countResegment(ids, token);
+}
+
+// (HW21, design section 4.7) The prompt's counts, read the way the run core (screens/analysis.js segmentStudy) reads
+// each film at its turn, so the prompt says what the batch will do:
+// - damaged: the film names an annotation file whose read is damaged (a rejected read is damaged), or what it read is
+//   not a record this app reads (recordProblem). A damaged film is counted nowhere else;
+// - unsaved: hasUnsavedEdits with the unsaved reads (plan Task 3): the editor holding the film's levels, and, only when
+//   its qc says landmark edits were committed, the old model (the prediction snapshot, else the stored result; a
+//   rejected read gives null) and the parsed file (null when the study names none or it is missing);
+// - handFilms: the file read whole and some hand level of it in the film's own region (handShown, the film as carrier).
+// The films are read one after another; once the prompt was withdrawn or replaced (its token no longer matches) the
+// count stops and its result is thrown away. A film deleted or re-added meanwhile is counted nowhere: its turn skips
+// it.
+async function countResegment(ids, token) {
+  const ours = () => confirmingResegment !== null && confirmingResegment.token === token;
+  const counts = { total: ids.length, handFilms: 0, unsaved: 0, damaged: 0 };
+  for (const id of ids) {
+    if (!ours()) return;
+    const study = getState().studies.find((item) => item.id === id);
+    if (!study) continue;
+    let record = null;
+    if (study.labelFile) {
+      let read;
+      try {
+        read = await readLabelRecord(study.labelFile);
+      } catch {
+        read = { status: 'damaged' };
+      }
+      if (read?.status === 'ok' && recordProblem(read.record) === null) record = read.record;
+      else if (read?.status !== 'missing') { counts.damaged += 1; continue; }
+    }
+    let oldModel = null;
+    if (study.qc?.manual_edits?.landmarks) {
+      oldModel = getPrediction(id)?.geometry ?? null;
+      if (!oldModel) {
+        try {
+          oldModel = (await predictionFacts(id))?.geometry ?? null;
+        } catch {
+          oldModel = null;
+        }
+      }
+    }
+    const live = getState();
+    const film = live.studies.find((item) => item.id === id && item.addedAt === study.addedAt);
+    if (!film) continue;
+    if (hasUnsavedEdits({ held: editorHoldsEdits(live, id), study: film, oldModel, record })) counts.unsaved += 1;
+    const shown = record ? handShown({ hand: handLevels(record), region: studyRegion(film), carrier: film }) : [];
+    if (shown.length > 0) counts.handFilms += 1;
+  }
+  if (!ours() || confirmingResegment.phase !== 'counting') return;
+  confirmingResegment = { ...confirmingResegment, phase: 'ready', counts };
+  refreshTable();
+}
+
+// Cancel and Escape: the prompt goes and focus returns to the button.
+function cancelResegment() {
+  confirmingResegment = null;
+  refreshTable('[data-find-key="resegment"]');
+}
+
+// The confirm's Re-segment: refused silently while resegmentBlocked holds (the button is disabled then too); otherwise
+// the prompt goes and the batch starts over the captured ids. startResegment sets the batch before its first await, so
+// the bar already shows the progress group, and focus lands on its Stop when the replaced button dropped it.
+function confirmResegment() {
+  const pending = confirmingResegment;
+  if (!pending || pending.phase !== 'ready' || resegmentBlocked(getState())) return;
+  confirmingResegment = null;
+  startResegment(pending.ids);
+  refreshTable(ifFocusDropped('[data-find-key="stop"]'));
 }
 
 // The old deleteAllStudies with two differences (spec 5.4): the targets are the captured ids, re-read
@@ -965,12 +1074,12 @@ async function deleteSelectedStudies(ids) {
   // between that click and this call, so the confirm handler can arrive holding null and
   // `new Set(null)` would throw. Withdraw the prompt and hand focus back to Delete, exactly as an
   // empty target set below does.
-  if (!Array.isArray(ids) || ids.length === 0) { confirmingSelected = null; confirmingRegion = null; refreshTable('[data-find-key="delete"]'); return; }
+  if (!Array.isArray(ids) || ids.length === 0) { confirmingSelected = null; confirmingRegion = null; confirmingResegment = null; refreshTable('[data-find-key="delete"]'); return; }
   const live = getState();
   if (barBlocked(live)) return;
   const wanted = new Set(ids);
   const targets = live.studies.filter((study) => study.source === 'real' && wanted.has(study.id));
-  confirmingSelected = null; confirmingRegion = null;
+  confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
   confirmingId = null;
   if (targets.length === 0) { refreshTable('[data-find-key="delete"]'); return; }
   setState({ deletingStudies: true });
@@ -1117,7 +1226,7 @@ export async function importBundleFrom(dir) {
   try {
     importing = true;
     setFlagsBusy('import');
-    confirmingSelected = null; confirmingRegion = null;
+    confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
     confirmingId = null;
     refreshTable();
     // (2026-11-16, the final review, I1) Label-record writes in flight end before the local records are read for the
@@ -1141,7 +1250,7 @@ export async function importBundleFrom(dir) {
       showToast(nothingToImportMessage(plan));
     } else {
       pendingImport = { dir, plan, studies: state.studies };
-      confirmingSelected = null; confirmingRegion = null;
+      confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
       confirmingId = null;
       refreshTable('[data-find-key="import-cancel"]');
     }
@@ -1546,7 +1655,7 @@ function buildBulkFlags(live) {
 
 export function render(state) {
   confirmingId = null;
-  confirmingSelected = null; confirmingRegion = null;
+  confirmingSelected = null; confirmingRegion = null; confirmingResegment = null;
   editingSubject = null;
   editingFlags = null;
   flagsPopup = null;
@@ -1651,7 +1760,7 @@ export function render(state) {
         el('div', {
           class: 'studies-bulk-prompt', role: 'group', 'aria-label': 'Confirm setting the region of the selected studies',
           'data-find-key': 'region-prompt',
-          onKeydown: (event) => { if (event.key === 'Escape') { event.preventDefault(); confirmingRegion = null; refreshTable('[data-find-key="region"]'); } },
+          onKeydown: (event) => { if (event.key === 'Escape') { event.preventDefault(); confirmingRegion = null; confirmingResegment = null; refreshTable('[data-find-key="region"]'); } },
         },
           el('span', {}, regionChangePrompt(plan, region)),
           el('button', {
@@ -1660,7 +1769,30 @@ export function render(state) {
           }, 'Set region'),
           el('button', {
             type: 'button', class: 'btn btn-small studies-bulk-cancel', 'data-find-key': 'region-cancel',
-            onClick: () => { confirmingRegion = null; refreshTable('[data-find-key="region"]'); },
+            onClick: () => { confirmingRegion = null; confirmingResegment = null; refreshTable('[data-find-key="region"]'); },
+          }, 'Cancel')));
+    }
+
+    // (2026-12-12, plan Task 8; design section 3) The Re-segment confirm takes the bar's place as the region prompt
+    // does: COUNTING_TEXT and Cancel while the films' annotation files are read, then the counts, Re-segment and
+    // Cancel.
+    if (confirmingResegment) {
+      const { phase, counts } = confirmingResegment;
+      return el('div', { class: 'studies-filters' },
+        el('div', {
+          class: 'studies-bulk-prompt', role: 'group', 'aria-label': 'Confirm re-segmenting the selected studies',
+          'data-find-key': 'resegment-prompt',
+          onKeydown: (event) => { if (event.key === 'Escape') { event.preventDefault(); cancelResegment(); } },
+        },
+          el('span', {}, phase === 'ready' ? resegmentPromptText(counts) : COUNTING_TEXT),
+          phase === 'ready' ? el('button', {
+            type: 'button', class: 'btn btn-small', 'data-find-key': 'resegment-confirm',
+            disabled: resegmentBlocked(live),
+            onClick: () => confirmResegment(),
+          }, 'Re-segment') : null,
+          el('button', {
+            type: 'button', class: 'btn btn-small studies-bulk-cancel', 'data-find-key': 'resegment-cancel',
+            onClick: () => cancelResegment(),
           }, 'Cancel')));
     }
 
@@ -1724,6 +1856,10 @@ export function render(state) {
         }, 'Stop'));
     } else {
       const plan = planBatch({ visible, selected: live.paramSelected, running: live.running });
+      // (2026-12-12, plan Task 8; design section 3, HW4) Re-segment N selected: every ticked visible film in a view the
+      // models read, segmented ones included. It asks first (askToResegment). Between the segment button and its note,
+      // inside the group, so the bar's own keys are unchanged. An import or export in flight refuses it.
+      const replan = planResegment({ visible, selected: live.paramSelected, running: live.running });
       // An import in flight refuses a batch too (S25): its placement rewrites the sidecars a run writes.
       action = el('div', { class: 'param-export-group' },
         el('button', {
@@ -1732,6 +1868,12 @@ export function render(state) {
           title: plan.enabled ? '' : (plan.note ?? ''),
           onClick: () => startBatch(plan.ids),
         }, plan.label),
+        el('button', {
+          type: 'button', class: 'btn btn-small', 'data-find-key': 'resegment',
+          disabled: !replan.enabled || importing || Boolean(live.flagsBusy),
+          title: replan.title ?? '',
+          onClick: () => askToResegment(replan.ids),
+        }, replan.label),
         plan.note ? el('span', { class: 'param-export-note', 'data-find-key': 'segment-note' }, plan.note) : null);
     }
     return el('div', { class: 'studies-filters' },
@@ -1790,14 +1932,24 @@ export function render(state) {
     // So does a pending Set region whose studies are no longer all ticked and visible.
     if (confirmingRegion && (live.studiesTab === 'parameters'
         || !confirmingRegion.plan.ids.every((id) => targets.includes(id)))) confirmingRegion = null;
+    // (2026-12-12, plan Task 8; design section 4.7) So does the Re-segment confirm, the moment the ticked visible films
+    // it would run (planResegment's ids, compared as a set) are no longer the ones it captured, or the user leaves for
+    // the Parameters tab. A count still reading for it is then thrown away (its token no longer matches).
+    if (confirmingResegment) {
+      const now = planResegment({ visible, selected, running: live.running }).ids;
+      if (live.studiesTab === 'parameters' || now.length !== confirmingResegment.ids.length
+        || !confirmingResegment.ids.every((id) => now.includes(id))) confirmingResegment = null;
+    }
     if (editingSubject && !studies.some((study) => study.id === editingSubject.id)) editingSubject = null;
     if (editingFlags && !studies.some((study) => study.id === editingFlags.id)) editingFlags = null;
     // (2026-11-16, study flags; FL18) The flag list keeps the films it opened on: an id leaves only when its film leaves
     // the library (NOT when a filter hides its row), and the list closes when none is left, when the user leaves for
-    // the Parameters tab, or when the import, Delete or Set region prompt takes the bar's place.
+    // the Parameters tab, or when the import, Delete, Set region or (2026-12-12) Re-segment prompt takes the bar's
+    // place.
     if (bulkFlags) {
       const kept = bulkFlags.ids.filter((id) => live.studies.some((study) => study.id === id && study.source === 'real'));
-      if (kept.length === 0 || live.studiesTab === 'parameters' || pendingImport || confirmingSelected || confirmingRegion) bulkFlags = null;
+      if (kept.length === 0 || live.studiesTab === 'parameters' || pendingImport || confirmingSelected
+        || confirmingRegion || confirmingResegment) bulkFlags = null;
       else if (kept.length !== bulkFlags.ids.length) bulkFlags = { ...bulkFlags, ids: kept };
     }
     // The import prompt likewise (ruling S26): withdrawn silently when the library is no longer the list its plan was
@@ -1845,10 +1997,11 @@ export function render(state) {
     // what Delete and Export read: every store key this screen reads must be here, or it silently
     // stops repainting for it. openMenu is the LAST entry on purpose (2026-10-19, final review; R16):
     // menuClosedInPlace() below rewrites that one slot when an outside press closes the menu without a
-    // rebuild.
+    // rebuild. (2026-12-12, plan Task 8) confirmingResegment is module scope too, and sits BEFORE bulkFlags:
+    // bulkClosedInPlace() and menuClosedInPlace() rewrite the last two slots by position.
     const key = [live.studies, live.query, live.running, confirmingId, confirmingSelected, confirmingRegion, editingSubject,
       editingFlags, exporting, importing, pendingImport, live.deletingStudies, live.flagsBusy, live.paramSelected, live.batch,
-      live.findSort, live.findFilters, bulkFlags, openMenu];
+      live.findSort, live.findFilters, confirmingResegment, bulkFlags, openMenu];
     if (sameKey(key, lastKey)) return;
     lastKey = key;
     // The summary always describes the whole library, not the filtered view, and counts with
@@ -1899,7 +2052,9 @@ export function render(state) {
       // progress group, and the batch's end replaces the group with the button. Land on the other.
       // The key is escaped: a header menu's keys carry stored values (a workspace path, a view typed by hand).
       // (2026-11-16, study flags) A flag's row leaves the list when its last holder loses it: focus goes to the box.
-      const fallback = { segment: 'stop', stop: 'segment' }[focusKey]
+      // (2026-12-12, plan Task 8) Re-segment is replaced by the progress group as Segment is; Stop still lands on
+      // Segment.
+      const fallback = { segment: 'stop', stop: 'segment', resegment: 'stop' }[focusKey]
         ?? (focusKey.startsWith('bulk-flag-') ? 'bulk-flag-input' : null);
       const byKey = (host, k) => host.querySelector(`[data-find-key="${CSS.escape(k)}"]`);
       const target = byKey(barHost, focusKey) ?? byKey(tableHost, focusKey)
