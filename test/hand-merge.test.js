@@ -116,9 +116,13 @@ const RECORD_ARGS = {
 // ---------- what hand work is ----------
 
 test('isHandEntry follows HW8 for every state and source', () => {
+  // (Final review FW-2) A level with source `model` and no geometry (`not_placed` or `not_visible`) is a level the model
+  // found that the film no longer showed when the file was written: a hide committed and recorded through Mark reviewed
+  // (the editor opened with no saved record). It is hidden by hand.
   const cases = [
     ['edited', 'model', true], ['edited', 'annotator', true], ['manual', 'annotator', true],
-    ['not_visible', 'annotator', true], ['not_visible', 'film_type', false], ['not_visible', 'model', false],
+    ['not_visible', 'annotator', true], ['not_visible', 'film_type', false], ['not_visible', 'model', true],
+    ['not_placed', 'model', true], ['not_placed', 'film_type', false],
     ['segmented', 'annotator', false], ['segmented', 'model', false], ['not_placed', 'annotator', false],
   ];
   for (const [state, source, expected] of cases) assert.equal(isHandEntry({ state, source }), expected, `${state}/${source}`);
@@ -231,6 +235,22 @@ test('handLevels keeps moved, placed and hidden-by-hand levels and nothing else'
   assert.deepEqual(hand.L5, { visible: false, source: 'annotator', geometry: null });
   assert.equal(hand.L4, undefined);
   assert.deepEqual(hand.L3, recordLevels(EXAMPLE).L3);
+});
+
+test('handLevels reads a model level the file holds with no geometry as hidden by hand (final review FW-2)', () => {
+  // What Mark reviewed writes for a film whose committed edits hid L5 (shown by default) and C3 (hidden by default on a
+  // lumbar film, but the model found it) and the second head, with no annotation file before.
+  const record = structuredClone(EXAMPLE);
+  record.levels.L5 = { state: 'not_placed', source: 'model', edited_points: [] };
+  record.levels.C3 = { state: 'not_visible', source: 'model', edited_points: [] };
+  record.femoral_heads = [EXAMPLE.femoral_heads[0], { id: 2, state: 'not_placed', source: 'model', edited_points: [] }];
+  const hand = handLevels(record);
+  assert.deepEqual(hand.L5, HIDDEN);
+  assert.deepEqual(hand.C3, HIDDEN);
+  assert.deepEqual(hand.FH2, HIDDEN);
+  assert.equal(hand.L4, undefined, 'a segmented level is not hand work');
+  assert.equal(hand.C4, undefined, 'a level the film type hides is not hand work');
+  assert.equal(recordProblem(record), null, 'a hide holds no geometry, as it should');
 });
 
 // ---------- the merge ----------
@@ -661,6 +681,29 @@ test('a hand head dragged toward the other femur is not a move', () => {
   assert.deepEqual(run(heads([[300, 500, 50], [325, 505, 48]])).moves, ['FH2']);
 });
 
+test('an untouched head that moves onto the reviewed spot of the hand head is a move (final review FW-1)', () => {
+  // The reviewer saw FH1 moved by hand from [480, 600, 50] to [500, 600, 50] and FH2 untouched at `farHead`; the next
+  // model finds both heads superimposed, so the untouched FH2 lands 1 px from where the hand FH1 was reviewed.
+  const hand = { FH1: shownHead([500, 600, 50], [480, 600, 50]) };
+  const run = (farHead, model) => {
+    const previous = heads([[500, 600, 50], farHead]);
+    const carrier = { id: 'carrier', region: 'lumbar', predictionId: 'p1', qc: { models: { vertebrae: 'hrnet' } }, geometry: model };
+    const merged = mergeLevels({ base: model, region: 'lumbar', hand, previous });
+    const projected = projectMerged({ ...merged, region: 'lumbar', carrier, base: model });
+    const exclude = handShown({ hand: merged.hand, region: 'lumbar', carrier });
+    const handHeads = exclude.filter(code => merged.hand[code].visible)
+      .map(code => ({ center: merged.hand[code].geometry.center, radius: merged.hand[code].geometry.radius }));
+    return { projected, moves: reviewMoves({ before: previous, after: projected, beforeRegion: 'lumbar', afterRegion: 'lumbar', exclude, handHeads }) };
+  };
+  const near = run([520, 600, 50], heads([[499, 600, 50], [501, 600, 50]]));
+  assert.deepEqual(near.projected.femoral_circles, [[500, 600, 50], [501, 600, 50]], 'precondition: the hand FH1 kept, FH2 at 501');
+  assert.deepEqual(near.moves, ['FH2'], 'FH2 moved 19 px');
+  const far = run([700, 600, 50], heads([[480, 600, 50], [501, 600, 50]]));
+  assert.deepEqual(far.moves, ['FH2'], 'FH2 moved 199 px');
+  // A control: the untouched head where it was reviewed is still no move.
+  assert.deepEqual(run([520, 600, 50], heads([[480, 600, 50], [521, 600, 50]])).moves, []);
+});
+
 test('a hand head is left out and the model head still counts', () => {
   const handHeads = [{ center: [100, 500], radius: 40 }];
   const before = heads([[100, 500, 40], [300, 500, 40]]);
@@ -755,6 +798,27 @@ test('a saved C7 with a placed centroid is not unsaved', () => {
   assert.equal(hasCommittedEdits({ study: centroidOnly, oldModel, record: placedCentroid }), false, 'a centroid-only C7');
   const later = { ...study, geometry: { ...cervicalBase(), vertebrae: { ...cervicalBase().vertebrae, C7: body(13, 110) } } };
   assert.equal(hasCommittedEdits({ study: later, oldModel, record: placed }), true, 'a C7 corner moved after the save still counts');
+});
+
+test('a hide recorded through Mark reviewed is saved, not unsaved (final review FW-2)', () => {
+  // The film shows L4 moved and no L5; the file Mark reviewed wrote says L4 edited, L5 not_placed, both source model.
+  const oldModel = lumbarWithL3();
+  const study = editedStudy(SAVED_L4);
+  delete study.geometry.vertebrae.L5;
+  const record = savedL4(SAVED_L4);
+  record.levels.L4.source = 'model';
+  record.levels.L5 = { state: 'not_placed', source: 'model', edited_points: [] };
+  assert.deepEqual(Object.keys(handLevels(record)).sort(), ['L4', 'L5']);
+  assert.equal(hasCommittedEdits({ study, oldModel, record }), false);
+  assert.equal(hasUnsavedEdits({ held: false, study, oldModel, record }), false);
+  // The same answers as for the file Save edits writes for that hide (not_visible, annotator).
+  const saved = { ...record, levels: { ...record.levels, L5: { state: 'not_visible', source: 'annotator', edited_points: [] } } };
+  assert.deepEqual(handLevels(record), handLevels(saved));
+  assert.equal(hasCommittedEdits({ study, oldModel, record: saved }), false);
+  const placedL5 = editedStudy(SAVED_L4);
+  placedL5.geometry.vertebrae.L5 = body(16, 90);
+  assert.equal(hasCommittedEdits({ study: placedL5, oldModel, record }), true, 'an L5 placed after that save is unsaved');
+  assert.equal(hasCommittedEdits({ study: placedL5, oldModel, record: saved }), true);
 });
 
 test('hasUnsavedEdits: a held editor; a committed edit; a discarded never-saved film is not', () => {

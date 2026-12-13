@@ -1003,6 +1003,27 @@ test('a hand level on one side only is taken from that side', () => {
   assert.equal(plan.conflicts, 0);
 });
 
+test('a bundle hide written through Mark reviewed is kept, and so is the bundle\'s mark (final review FW-2)', () => {
+  // The bundle film shows L2 moved and no L5; its file, written by Mark reviewed with no record before, says L2 edited
+  // and L5 not_placed, both with source model.
+  const study = segmentedLocal('SP-1000');
+  const shows = lumbarResult({ moved: { L2: 40 } });
+  delete shows.vertebrae.L5;
+  const record = withHand(labelRecord(day(12)), {
+    L2: { ...handBody(940, 600, 900), source: 'model' }, L5: { state: 'not_placed', source: 'model', edited_points: [] },
+  });
+  const entry = entryFor('film', { hash: HASH_A, record, study: { reviewedAt: day(4), geometry: shows, measurements: MEASURED } });
+  const plan = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) } });
+  const [item] = plan.merge;
+  assert.equal(item.base, 'local');
+  assert.deepEqual(item.levels.L5, { visible: false, source: 'annotator', geometry: null }, 'the bundle\'s hide is kept');
+  assert.equal(item.projected.vertebrae.L5, undefined);
+  assert.deepEqual(item.projected.vertebrae.L2.superior, [[940, 600], [1140, 600]]);
+  assert.deepEqual([item.reviewedAt, item.markLost, item.reviewMoved], [day(4), false, null], 'the bundle\'s mark survives');
+  const done = confirmedMerge(item, study);
+  assert.deepEqual([done.record.levels.L5.state, done.record.levels.L5.source], ['not_visible', 'annotator']);
+});
+
 test('a level edited on both sides is settled by the choice', () => {
   const study = segmentedLocal('SP-1000', { shows: lumbarResult({ moved: { L4: 30 } }) });
   const run = (conflict, bundleAt = day(12)) => {

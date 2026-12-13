@@ -40,14 +40,24 @@ function rawEntry(record, code) {
 
 // ---------- what hand work is ----------
 
+// (Final review FW-2) A level the model found that the film did not show when the file was written: source `model` and
+// no geometry. Every edit in the editor stamps `annotator` (levels.js toggleVisible, toggleGroup, placing, moving,
+// clearing, removing a part), and revertLevel gives `model` back with the model's geometry; the merge and the import
+// write `model` only with geometry. So the one writer of this pair is openEditor with no saved record over a study
+// that lacks a level its model has: a hide committed, then recorded by Mark reviewed (writeReviewRecord), or by Save
+// edits after a restart lost the editor, as every version since 1.1 has written it.
+const hiddenFromModel = raw => raw.source === 'model' && (raw.state === 'not_placed' || raw.state === 'not_visible');
+
 /**
  * (HW8) Whether a raw record level or head is hand work: its state is `edited` or `manual`, whatever its source, or it
- * is `not_visible` with source `annotator` (hidden by hand). `annotator` + `segmented` (switched off and on again) and
- * `annotator` + `not_placed` are not.
+ * is hidden by hand: `not_visible` with source `annotator`, or (final review FW-2) `not_placed` or `not_visible` with
+ * source `model`, the way a hide is written when the editor that held it was opened with no saved record.
+ * `annotator` + `segmented` (switched off and on again), `annotator` + `not_placed` and any `film_type` level are not.
  */
 export function isHandEntry(raw) {
   if (!raw || typeof raw !== 'object') return false;
-  return raw.state === 'edited' || raw.state === 'manual' || (raw.state === 'not_visible' && raw.source === 'annotator');
+  return raw.state === 'edited' || raw.state === 'manual' || (raw.state === 'not_visible' && raw.source === 'annotator')
+    || hiddenFromModel(raw);
 }
 
 /**
@@ -72,7 +82,8 @@ export function recordProblem(record) {
 
 /**
  * The hand levels of a record (HW8), read through `recordLevels`, keyed by code (heads by their id, FH1 = 1):
- * `{ visible, source, geometry }`; a level hidden by hand is `{ visible: false, source: 'annotator', geometry: null }`.
+ * `{ visible, source, geometry }`; a level hidden by hand is `{ visible: false, source: 'annotator', geometry: null }`,
+ * a `model` level the file holds with no geometry (`not_placed` too: FW-2) among them.
  * A head the record calls `edited` also carries `modelCircle` (`{ center, radius }`, from `recordHeadModels`): the
  * circle it was edited from, a sibling of `geometry`, never inside it. Every other code is left out.
  * @returns {Object<string, {visible: boolean, source: string, geometry: object|null, modelCircle?: object}>}
@@ -85,7 +96,7 @@ export function handLevels(record) {
     const raw = rawEntry(record, code);
     if (!isHandEntry(raw) || !read[code]) continue;
     const { visible, source, geometry } = read[code];
-    const entry = visible ? { visible, source, geometry } : { visible: false, source: 'annotator', geometry: null };
+    const entry = visible && !hiddenFromModel(raw) ? { visible, source, geometry } : { visible: false, source: 'annotator', geometry: null };
     const modelCircle = kindOf(code) === 'circle' && raw.state === 'edited' ? heads[code]?.modelCircle : null;
     hand[code] = modelCircle ? { ...entry, modelCircle } : entry;
   }
@@ -319,15 +330,23 @@ function pairsInto(from, into, tolerance, taken = new Set(), i = 0) {
 
 // (HW9) Whether the heads the reviewer saw are still where they were, as a set, never by slot: every shown head that is
 // not a hand head pairs with a distinct reviewed head, and no more reviewed heads are left over than there are hand
-// heads. Each hand circle takes out one shown circle equal to it (1e-6).
+// heads the reviewed heads do not hold. Each hand circle takes out one shown circle equal to it (1e-6), and one reviewed
+// circle equal to it, so an untouched head can never pair with the spot where the hand head was reviewed (final review
+// FW-1); a hand head the reviewer did not see where it is now (it moved since) leaves one reviewed head unpaired.
 function headsStayed({ was, now, hands, tolerance }) {
   const shown = headCircles(now);
+  const reviewed = headCircles(was);
+  let found = 0;
   for (const hand of hands) {
     const k = shown.findIndex(circle => sameDisc(circle, hand));
     if (k >= 0) shown.splice(k, 1);
+    const j = reviewed.findIndex(circle => sameDisc(circle, hand));
+    if (j >= 0) {
+      reviewed.splice(j, 1);
+      found += 1;
+    }
   }
-  const reviewed = headCircles(was);
-  return pairsInto(shown, reviewed, tolerance) && reviewed.length - shown.length <= hands.length;
+  return pairsInto(shown, reviewed, tolerance) && reviewed.length - shown.length <= hands.length - found;
 }
 
 /**

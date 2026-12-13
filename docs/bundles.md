@@ -244,7 +244,9 @@ with no base drops its model record, so it reads as placed by hand.
 
 **Hand levels.** A level is hand work when it was moved, placed or hidden by hand (HW8, see [the level
 editor](level-editor.md#the-label-record)): `edited` or `manual` in the annotation file, or `not_visible` from the
-annotator. This library's come from its annotation file; the bundle's from its own, when `Hand-edited levels from the
+annotator. A level the model found that the file records with no geometry (`not_placed` or `not_visible` with source
+`model`) is hidden by hand too: that is how Mark reviewed wrote a hide committed before the film had a file (final
+review FW-2). This library's come from its annotation file; the bundle's from its own, when `Hand-edited levels from the
 bundle` is ticked.
 
 - A level that is hand work on one side only takes that side's level, whichever record is newer.

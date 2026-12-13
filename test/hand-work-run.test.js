@@ -18,7 +18,7 @@ import { newStudy } from '../renderer/screens/studies.js';
 import { segmentStudy, setFilePayload, storedImageFacts, ensureFilm, regionLock } from '../renderer/screens/analysis.js';
 import { getState, setState, subscribe } from '../renderer/store.js';
 import {
-  enterLevelEditor, toggleLevelVisible, hasStashedEditor, forgetLevelEditor, exitNow, saveLevelEdits,
+  enterLevelEditor, toggleLevelVisible, hasStashedEditor, forgetLevelEditor, exitNow, saveLevelEdits, writeReviewRecord,
 } from '../renderer/level-editor.js';
 import { openEditor, setLevelGeometry, toggleVisible, levelState } from '../renderer/data/levels.js';
 import { toLabelRecord } from '../renderer/data/label-record.js';
@@ -702,6 +702,39 @@ test('a first segmentation whose sidecar write fails shows today\'s toast alone'
     setFilePayload(id, BYTES);
     assert.deepEqual(await segmentStudy(id), { ok: true, warning: 'the segmentation images could not be stored: disk full' });
     assert.equal(getState().toast, 'Saved the measurements, but the segmentation images could not be stored: disk full');
+  });
+});
+
+// ---------- a hide recorded through Mark reviewed (final review FW-2) ----------
+
+test('a hide committed, then marked reviewed with no annotation file, stays hidden through a re-run and keeps the mark', async (t) => {
+  const id = 'SP-9180';
+  const model = lumbar();
+  // The committed edits: L4 moved and L5 hidden, on the study only (the editor that held them was lost to a restart).
+  const shows = withL4(model);
+  delete shows.vertebrae.L5;
+  const study = segmented(id, shows, { predictionId: 'p-old', reviewedAt: REVIEWED_AT, qc: { ...QC, manual_edits: { landmarks: true, femoral: false } } });
+  const sidecar = { prediction_id: 'p-old', image_png: 'AAAA', mask_png: 'AAAA', labels: { L1: 20 }, geometry: model,
+    measurements: MEASUREMENTS, qc: QC };
+  const { bridge, calls, files } = makeBridge({ answer: model, oldModel: model, sidecar });
+  await harness(t, bridge, [study], async () => {
+    // Mark reviewed writes the file from the stored state (level-editor.js writeReviewRecord, saved: null).
+    assert.equal(await writeReviewRecord(id), 'written');
+    const file = record(id).labelFile;
+    const reviewed = files.get(file);
+    assert.deepEqual([reviewed.levels.L5.state, reviewed.levels.L5.source], ['not_placed', 'model'], 'precondition: how the hide is written');
+    assert.deepEqual([reviewed.levels.L4.state, reviewed.levels.L4.source], ['edited', 'model']);
+
+    setFilePayload(id, BYTES);
+    const outcome = await segmentStudy(id, { batch: true });
+    assert.deepEqual(outcome, { ok: true, kept: 2, review: 'kept' }, 'L4 and the hidden L5 kept; the mark is not lost on L5');
+    const after = record(id);
+    assert.equal(after.geometry.vertebrae.L5, undefined, 'L5 stays hidden');
+    assert.deepEqual(after.geometry.vertebrae.L4.superior, HAND_L4.superior);
+    assert.equal(after.reviewedAt, REVIEWED_AT);
+    assert.equal(Object.hasOwn(after.qc, 'review_moved'), false);
+    const written = calls.saveLabelRecord.at(-1).record;
+    assert.deepEqual([written.levels.L5.state, written.levels.L5.source], ['not_visible', 'annotator'], 'the rewritten file names the hide');
   });
 });
 

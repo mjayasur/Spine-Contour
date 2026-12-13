@@ -451,7 +451,9 @@ HW1–HW26; plan `docs/superpowers/plans/2026-12-12-hand-work-reruns-import.md`)
 run card, FILM UNAVAILABLE's Re-run, RUN WITH MARKS, a Segment batch and the Find tab's **Re-segment N selected**) reads
 the film's record first and keeps its hand work: a level that is `edited` or `manual`, or `not_visible` from the
 annotator, keeps its place and visibility, and every other level takes the new model's result (HW1, HW8). A level only
-switched off and on again (`annotator` + `segmented`) is not hand work.
+switched off and on again (`annotator` + `segmented`) is not hand work. A level the model found that the record holds
+with no geometry and source `model` (`not_placed` or `not_visible`) is hidden by hand: Mark reviewed writes a hide
+that way when the film had no record and its hide was committed but never saved (final review FW-2).
 
 - **The numbers** are measured once over the merged film; a film with no hand level in its region gets exactly the
   plain run's result (HW16).
