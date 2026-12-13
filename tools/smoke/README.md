@@ -974,7 +974,8 @@ film unreviewed with no record, Re-run starts no run and toasts the sentence). `
 
 **Known baseline** (2026-12-13, branch `claude/hand-work-reruns`, the five phases in order on fresh `%TEMP%` profiles as
 above, one app at a time; DOM, store and file reads only, no screenshots): phase a **19/19**, phase b **24/24**, phase c
-**38/38**, phase d **50/50**, phase e **9/9**.
+**38/38**, phase d **50/50**, phase e **9/9**. After the final review's fix wave (2026-12-13, `043691b`): a 19/19, b 24/24,
+c 38/38, d **51/51** (FW-9's check in d5), e 9/9.
 
 ## Running the Re-segment suite
 
@@ -1011,7 +1012,8 @@ it` and cleared by Mark reviewed; while a bundle import reads, the Re-segment bu
 opening no prompt, enabled again once the import ends; no console errors. Cleanup in `finally` removes both studies,
 their stashed editor, sidecars and records, and the empty folder the refused import read.
 
-**Known baseline** (2026-12-13, branch `claude/hand-work-reruns`, a fresh launch, the CPU processor): **33/33**.
+**Known baseline** (2026-12-13, branch `claude/hand-work-reruns`, a fresh launch, the CPU processor): **33/33**; after
+the final review's fix wave (FW-8's and FW-10's checks), **35/35**.
 
 **`smoke-persist.mjs` (2026-12-12, HW2).** Phase restart's section E re-runs SP-9000, the same film with the same model,
 so the re-run now keeps the review mark: the store patch that seeds the failure also seeds `reviewedAt:
