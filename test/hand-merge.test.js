@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   isHandEntry, recordProblem, handLevels, withHeadOrigins, mergeLevels, handShown, projectMerged, frameFits,
-  mergedRecord, REVIEW_TOLERANCE, reviewMoves, hasCommittedEdits, hasUnsavedEdits,
+  mergedRecord, REVIEW_TOLERANCE, reviewMoves, hasCommittedEdits, hasUnsavedEdits, combineHand, mergeComment,
 } from '../renderer/data/hand-merge.js';
 import { LABEL_SCHEMA, recordLevels, recordHeadModels } from '../renderer/data/label-record.js';
 import { matchHeads, headsInStep, levelsFromGeometry, levelPoints, revertLevel } from '../renderer/data/levels.js';
@@ -765,4 +765,179 @@ test('hasUnsavedEdits: a held editor; a committed edit; a discarded never-saved 
   assert.equal(hasUnsavedEdits({ held: false, study: editedStudy(COMMITTED_L4, { landmarks: false }), oldModel, record: null }), false,
     'no committed edits: whatever the levels');
   assert.equal(hasUnsavedEdits({ held: false, study: { ...editedStudy(COMMITTED_L4), qc: null }, oldModel, record: null }), false, 'no qc');
+});
+
+// ---------- combining the two sides of an import (plan 2026-12-12 Task 9; rulings P13, P15, P21) ----------
+
+const EARLIER = '2026-12-01T10:00:00.000Z';
+const LATER = '2026-12-05T10:00:00.000Z';
+// combineHand with the bundle saved later and nothing on either side unless given.
+const combine = over => combineHand({ local: {}, bundle: {}, choice: 'newer', localSavedAt: EARLIER, bundleSavedAt: LATER, ...over });
+const centreOf = (out, code) => out.hand[code]?.geometry?.center ?? null;
+
+test('hidden heads on both sides with different numbers are one hidden head', () => {
+  // Base [100,500,40] and [300,500,40]. Both studies show only [300,500,40], so each side's hidden head (local FH2,
+  // bundle FH1, neither knowing the circle it hid) finds the femur [100,500] by elimination.
+  const base = [[100, 500, 40], [300, 500, 40]];
+  const out = combine({
+    local: { FH2: hiddenHead() }, bundle: { FH1: hiddenHead() },
+    basePool: base, localStudy: heads([[300, 500, 40]]), bundleStudy: heads([[300, 500, 40]]),
+  });
+  assert.deepEqual(Object.keys(out.hand), ['FH2'], 'one hidden head, under the local code');
+  assert.equal(out.hand.FH2.visible, false);
+  assert.deepEqual(out.from, { FH2: 'local' });
+  assert.deepEqual(out.conflicts, []);
+
+  // Hidden on different femurs: a conflict, and the choice keeps one.
+  for (const [choice, side] of [['library', 'local'], ['bundle', 'bundle']]) {
+    const apart = combine({
+      local: { FH2: hiddenHead() }, bundle: { FH1: hiddenHead() }, choice,
+      basePool: base, localStudy: heads([[300, 500, 40]]), bundleStudy: heads([[100, 500, 40]]),
+    });
+    assert.deepEqual(Object.keys(apart.hand), ['FH2'], choice);
+    assert.deepEqual(apart.from, { FH2: side }, choice);
+    assert.deepEqual(apart.conflicts, ['FH2'], choice);
+  }
+});
+
+test('a head hidden on one side and edited on the other, same femur, is one conflict', () => {
+  const base = heads([[100, 500, 40], [300, 500, 40]]);
+  const localStudy = heads([[100, 500, 40]]);                    // the local film hid the head on the femur [300,500]
+  const bundleStudy = heads([[100, 500, 40], [305, 500, 40]]);
+  for (const [choice, side] of [['library', 'local'], ['bundle', 'bundle'], ['newer', 'bundle']]) {
+    const out = combine({
+      local: { FH2: hiddenHead() }, bundle: { FH1: shownHead([305, 500, 40], [300, 500, 40]) }, choice,
+      basePool: base.femoral_circles, localStudy, bundleStudy,
+    });
+    assert.deepEqual(out.conflicts, ['FH2'], choice);
+    assert.deepEqual(out.from, { FH2: side }, choice);
+    const merged = mergeLevels({ base, region: 'lumbar', hand: out.hand, previous: side === 'local' ? localStudy : bundleStudy });
+    const shown = ['FH1', 'FH2'].map(code => merged.levels[code]).filter(level => level.visible && level.geometry);
+    assert.ok(shown.some(level => level.source === 'model' && level.geometry.center[0] === 100), `${choice}: the [100,500] model head stays visible`);
+    assert.equal(shown.length, side === 'local' ? 1 : 2, choice);
+  }
+});
+
+test('a hidden head keeps its femur when the same side dragged the other head toward it', () => {
+  // The local file hid FH1 and dragged FH2 from [320,505,48] to [305,500,48], over the femur FH1 hid.
+  const record = recordWithHeads([hiddenEntry(1), {
+    id: 2, state: 'edited', source: 'annotator', edited_points: ['center'], center: [305, 500], radius: 48, rim: null,
+    model_circle: { center: [320, 505], radius: 48 },
+  }]);
+  const localStudy = heads([[305, 500, 48]]);
+  const bundle = { FH1: shownHead([298, 500, 50], [300, 500, 50]) };
+  const run = (stored) => {
+    const read = withHeadOrigins(handLevels(record), record, heads(stored));
+    const out = combine({ local: { FH1: read.FH1, FH2: read.FH2 }, bundle, basePool: stored, localStudy,
+      bundleStudy: heads([[298, 500, 50], [320, 505, 48]]) });
+    return { read, out, merged: mergeLevels({ base: heads(stored), region: 'lumbar', hand: out.hand, previous: localStudy }) };
+  };
+
+  const inStep = run([[300, 500, 50], [320, 505, 48]]);
+  assert.deepEqual(inStep.read.FH1.modelCircle, { center: [300, 500], radius: 50 }, 'precondition: in step, FH1 hid [300,500]');
+  assert.deepEqual(inStep.out.conflicts, ['FH1'], 'the hidden FH1 pairs with the bundle\'s FH1');
+  assert.deepEqual(centreOf(inStep.out, 'FH1'), [298, 500], 'the bundle saved later: its circle');
+  assert.deepEqual(centreOf(inStep.out, 'FH2'), [305, 500], 'the local FH2 comes in at FH2');
+  assert.deepEqual(inStep.out.from, { FH1: 'bundle', FH2: 'local' });
+  assert.ok(inStep.merged.levels.FH1.visible && inStep.merged.levels.FH2.visible, 'both heads visible');
+  assert.deepEqual(inStep.merged.levels.FH1.geometry.center, [298, 500]);
+  assert.deepEqual(inStep.merged.levels.FH2.geometry.center, [305, 500]);
+
+  // Out of step: elimination with FH2's reference [320,505] still gives FH1 the femur [300,500].
+  const outOfStep = run([[320, 505, 48], [300, 500, 50]]);
+  assert.equal('modelCircle' in outOfStep.read.FH1, false, 'precondition: out of step, FH1 knows no circle');
+  assert.deepEqual(outOfStep.out.conflicts, ['FH1']);
+  assert.deepEqual(centreOf(outOfStep.out, 'FH1'), [298, 500]);
+  assert.deepEqual(centreOf(outOfStep.out, 'FH2'), [305, 500]);
+  assert.deepEqual(outOfStep.merged.levels.FH1.geometry.center, [305, 500], 'numbered in the base\'s order (P23)');
+  assert.deepEqual(outOfStep.merged.levels.FH2.geometry.center, [298, 500]);
+});
+
+test('heads with no base circle pair all at once, nearest first', () => {
+  const out = combine({
+    local: { FH1: shownHead([300, 500, 50]), FH2: shownHead([320, 505, 48]) }, bundle: { FH1: shownHead([319, 505, 48]) },
+    basePool: [], localStudy: heads([[300, 500, 50], [320, 505, 48]]), bundleStudy: heads([[319, 505, 48]]),
+  });
+  assert.deepEqual(centreOf(out, 'FH1'), [300, 500], 'local FH1 is not the bundle head\'s pair');
+  assert.deepEqual(centreOf(out, 'FH2'), [319, 505], 'the bundle head pairs with local FH2, 1 px away, and is newer');
+  assert.deepEqual(out.from, { FH1: 'local', FH2: 'bundle' });
+  assert.deepEqual(out.conflicts, ['FH2']);
+});
+
+test('overlapping heads, each side edited a different femur: both come in, no conflict', () => {
+  const out = combine({
+    local: { FH1: shownHead([312, 500, 50], [300, 500, 50]) }, bundle: { FH2: shownHead([330, 505, 48], [320, 505, 48]) },
+    basePool: [[300, 500, 50], [320, 505, 48]],
+    localStudy: heads([[312, 500, 50], [320, 505, 48]]), bundleStudy: heads([[300, 500, 50], [330, 505, 48]]),
+  });
+  assert.deepEqual(out.conflicts, [], 'their own circles overlap, but they came from different femurs');
+  assert.deepEqual(centreOf(out, 'FH1'), [312, 500]);
+  assert.deepEqual(centreOf(out, 'FH2'), [330, 505]);
+  assert.deepEqual(out.from, { FH1: 'local', FH2: 'bundle' });
+});
+
+test('hand heads from both sides: a hidden head and an edited one are one conflict', () => {
+  const both = (choice, over = {}) => combine({
+    local: { FH1: hiddenHead([100, 500, 40]) }, bundle: { FH1: shownHead([104, 500, 40], [100, 500, 40]) }, choice,
+    basePool: [[100, 500, 40], [300, 500, 40]], localStudy: heads([[300, 500, 40]]),
+    bundleStudy: heads([[104, 500, 40], [300, 500, 40]]), ...over,
+  });
+  const kept = both('library');
+  assert.deepEqual(kept.conflicts, ['FH1']);
+  assert.equal(kept.hand.FH1.visible, false, 'this library\'s: hidden');
+  assert.deepEqual(kept.from, { FH1: 'local' });
+  const taken = both('bundle');
+  assert.deepEqual(taken.conflicts, ['FH1']);
+  assert.deepEqual(centreOf(taken, 'FH1'), [104, 500], 'the bundle\'s: the circle');
+  assert.deepEqual(taken.from, { FH1: 'bundle' });
+  assert.deepEqual(both('newer').from, { FH1: 'bundle' }, 'newer: the bundle saved later');
+  assert.deepEqual(both('newer', { bundleSavedAt: EARLIER }).from, { FH1: 'local' }, 'newer on a tie: this library\'s (P15)');
+  assert.deepEqual(both('newer', { bundleSavedAt: 'garbage' }).from, { FH1: 'local' }, 'a time that does not parse keeps this library\'s');
+  assert.deepEqual(both('newer', { localSavedAt: undefined }).from, { FH1: 'local' }, 'so does a missing one');
+});
+
+test('hand heads from both sides: more than two come in, the losing side\'s are dropped and counted', () => {
+  // No base circle (every femur unknown), and no two heads within a radius of each other: four unpaired heads.
+  const sides = {
+    local: { FH1: shownHead([100, 500, 40]), FH2: shownHead([300, 500, 40]) },
+    bundle: { FH1: shownHead([500, 500, 40]), FH2: shownHead([700, 500, 40]) },
+    basePool: [], localStudy: heads([[100, 500, 40], [300, 500, 40]]), bundleStudy: heads([[500, 500, 40], [700, 500, 40]]),
+  };
+  const tie = combine({ ...sides, bundleSavedAt: EARLIER });
+  assert.deepEqual([centreOf(tie, 'FH1'), centreOf(tie, 'FH2')], [[100, 500], [300, 500]], 'newer on a tie: the two local heads');
+  assert.deepEqual(tie.from, { FH1: 'local', FH2: 'local' });
+  assert.deepEqual(tie.conflicts, ['FH1', 'FH2'], 'each dropped bundle head counts its own code');
+
+  const newer = combine(sides);
+  assert.deepEqual([centreOf(newer, 'FH1'), centreOf(newer, 'FH2')], [[500, 500], [700, 500]], 'the bundle saved later: its two heads');
+  assert.deepEqual(newer.from, { FH1: 'bundle', FH2: 'bundle' });
+  assert.deepEqual(newer.conflicts, ['FH1', 'FH2']);
+
+  assert.deepEqual(combine({ ...sides, choice: 'library' }).from, { FH1: 'local', FH2: 'local' }, 'keep this library\'s');
+  assert.deepEqual(combine({ ...sides, choice: 'bundle', bundleSavedAt: EARLIER }).from, { FH1: 'bundle', FH2: 'bundle' }, 'keep the bundle\'s');
+
+  // One local head and two bundle heads, the local side preferred, none of them paired (a known and an unknown femur
+  // never pair; a hidden head on another femur has no candidate): the bundle head on a femur no kept head has comes in
+  // first, hidden or not, and the other is dropped.
+  const femurs = combine({
+    local: { FH1: shownHead([300, 500, 40], [300, 500, 40]) },
+    bundle: { FH1: hiddenHead([700, 500, 40]), FH2: shownHead([1500, 500, 40]) },
+    choice: 'library', basePool: [[300, 500, 40], [700, 500, 40]],
+  });
+  assert.deepEqual(centreOf(femurs, 'FH1'), [300, 500], 'the local head keeps its code');
+  assert.equal(femurs.hand.FH2.visible, false, 'the bundle\'s hidden head on the other femur takes the free code');
+  assert.deepEqual(femurs.from, { FH1: 'local', FH2: 'bundle' });
+  assert.deepEqual(femurs.conflicts, ['FH2'], 'the bundle head on no known femur is dropped, under its own code');
+});
+
+test('mergeComment: the bundle\'s when the local one is blank, else the newer (P15)', () => {
+  const at = { localSavedAt: EARLIER, bundleSavedAt: LATER };
+  assert.equal(mergeComment({ local: null, bundle: ' theirs ', ...at }), 'theirs');
+  assert.equal(mergeComment({ local: '   ', bundle: 'theirs', localSavedAt: LATER, bundleSavedAt: EARLIER }), 'theirs', 'a blank comment is none');
+  assert.equal(mergeComment({ local: 'mine', bundle: 'theirs', ...at }), 'theirs', 'the bundle saved later');
+  assert.equal(mergeComment({ local: 'mine', bundle: 'theirs', localSavedAt: LATER, bundleSavedAt: EARLIER }), 'mine');
+  assert.equal(mergeComment({ local: 'mine', bundle: 'theirs', localSavedAt: LATER, bundleSavedAt: LATER }), 'mine', 'a tie keeps the local one');
+  assert.equal(mergeComment({ local: 'mine', bundle: 'theirs', localSavedAt: EARLIER, bundleSavedAt: 'x' }), 'mine', 'so does a time that does not parse');
+  assert.equal(mergeComment({ local: 'mine', bundle: null, ...at }), 'mine', 'the bundle has none: the local one stays');
+  assert.equal(mergeComment({ local: null, bundle: undefined, ...at }), null);
 });

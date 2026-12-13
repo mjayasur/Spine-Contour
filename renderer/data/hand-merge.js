@@ -2,9 +2,10 @@
 // §2, §4.1; plan 2026-12-12 Tasks 2 and 3). A level the person moved, placed or hid keeps its place; every other level
 // takes the current model's result. This module says what hand work is (HW8), reads it from a label record, merges it
 // over a model result (§4.1, P23 for the femoral heads), projects the merge with the model's anchors (HW17), guards the
-// frame (HW25), builds the rewritten record (§4.4), tests whether the reviewed levels moved (HW9) and says whether a
-// film holds unsaved edits (HW12, §4.6). The run core (screens/analysis.js segmentStudy), the Re-segment batch and the
-// import planner (data/bundle.js) call it.
+// frame (HW25), builds the rewritten record (§4.4), tests whether the reviewed levels moved (HW9), says whether a
+// film holds unsaved edits (HW12, §4.6) and, for an import, combines the hand levels and comments of its two sides
+// (§4.8, P13, P15; plan Task 9). The run core (screens/analysis.js segmentStudy), the Re-segment batch and the import
+// planner (data/bundle.js) call it.
 //
 // Pure: no DOM, no store, no I/O. Nothing here mutates its arguments, and nothing it returns shares a point array with
 // them. Points are [x, y] in pixels of the stored image, origin top-left.
@@ -13,7 +14,7 @@ import {
   LEVEL_CODES, kindOf, levelsFromGeometry, filmTypeDefaults, matchHeads, headsInStep, levelPoints, pointsWithin,
   sameGeometry, hasCentroid,
 } from './levels.js';
-import { recordLevels, recordHeadModels, toLabelRecord, isPlainRecord } from './label-record.js';
+import { recordLevels, recordHeadModels, toLabelRecord, isPlainRecord, normalizeComment } from './label-record.js';
 import { projectGeometry, projectsLevel } from './level-projection.js';
 import { levelContours } from './contours.js';
 import { studyRegion } from './cervical.js';
@@ -396,4 +397,196 @@ export function hasCommittedEdits({ study, oldModel, record }) {
  */
 export function hasUnsavedEdits({ held, study, oldModel, record }) {
   return Boolean(held) || (study?.qc?.manual_edits?.landmarks === true && hasCommittedEdits({ study, oldModel, record }));
+}
+
+// ---------- an import's two sides (design §4.8; P13, P15, P21; plan Task 9) ----------
+
+// When a record was saved, as a time, or null when `saved_at` is absent or does not parse. Date.parse is handed strings
+// only: it would read a number as a year.
+const timeOf = (value) => {
+  const time = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(time) ? null : time;
+};
+
+// (P15) Whether the bundle's side is the newer: both times parse and the bundle's is strictly later. A tie, or a time
+// that does not parse, keeps the local side.
+const bundleIsNewer = (localSavedAt, bundleSavedAt) => {
+  const local = timeOf(localSavedAt);
+  const bundle = timeOf(bundleSavedAt);
+  return local !== null && bundle !== null && bundle > local;
+};
+
+// Two hand levels are the same when their visibility is and their geometry is (sameGeometry, 1e-6; a circle by its
+// centre and radius).
+const sameHandLevel = (a, b) => a.visible === b.visible && sameGeometry(a.geometry ?? null, b.geometry ?? null);
+
+// One side's hand heads, each with the femur it came from (P13): the index of a base circle, or null when unknown.
+// A shown head's reference is its model circle, else its own circle; a hidden one's the circle it hid (withHeadOrigins).
+// The side's referenced heads find their femurs in one matchHeads call. A hidden head with no reference finds its femur
+// by elimination: the one usable base circle left unmatched by the side's shown hand heads' references plus its study's
+// circles less those heads' own circles (1e-6); unknown when none or two are left. `elimination` is kept for pairing.
+function sideHeads(side, hand, pool, study) {
+  const heads = HEADS.filter(code => hand?.[code]).map((code) => {
+    const entry = hand[code];
+    const shown = entry.visible !== false;
+    const own = shown ? discOf(entry.geometry) : null;
+    const ref = shown ? (discOf(entry.modelCircle) ?? own) : discOf(entry.modelCircle);
+    return { side, code, entry, shown, own, ref, femur: null };
+  });
+  const referenced = heads.filter(head => head.ref);
+  matchHeads(pool, referenced.map(head => head.ref)).forEach((k, i) => { referenced[i].femur = k; });
+
+  const shownHeads = heads.filter(head => head.shown);
+  const studyCircles = (Array.isArray(study?.femoral_circles) ? study.femoral_circles : []).map(slotDisc).filter(Boolean)
+    .filter(circle => !shownHeads.some(head => head.own && sameDisc(head.own, circle)));
+  const elimination = [...shownHeads.map(head => head.ref).filter(Boolean), ...studyCircles];
+  const unreferenced = heads.filter(head => !head.shown && !head.ref);
+  if (unreferenced.length > 0) {
+    const taken = new Set(matchHeads(pool, elimination).filter(k => k !== null));
+    const left = pool.map((circle, k) => (circle && !taken.has(k) ? k : -1)).filter(k => k >= 0);
+    for (const head of unreferenced) head.femur = left.length === 1 ? left[0] : null;
+  }
+  return { heads, elimination };
+}
+
+// (P13) The pairs of hand heads from the two sides, in this order: shown with shown (the same known femur, then the
+// unknown ones through one matchHeads call over their own circles), hidden with shown (the local side's hidden heads
+// first), hidden with hidden (the same femur or either unknown, then any two left over, a pair that is a conflict).
+function pairHeads(local, bundle) {
+  const pairs = [];
+  const paired = new Set();
+  const free = head => !paired.has(head);
+  const pair = (a, b, forced = false) => {
+    const [l, d] = a.side === 'local' ? [a, b] : [b, a];
+    pairs.push({ local: l, bundle: d, forced });
+    paired.add(l);
+    paired.add(d);
+  };
+
+  for (const l of local.heads.filter(head => head.shown && head.femur !== null)) {
+    const b = bundle.heads.find(head => head.shown && free(head) && head.femur === l.femur);
+    if (b) pair(l, b);
+  }
+  const unknownShown = side => side.heads.filter(head => head.shown && free(head) && head.femur === null && head.own);
+  const localUnknown = unknownShown(local);
+  const bundleUnknown = unknownShown(bundle);
+  matchHeads(bundleUnknown.map(head => head.own), localUnknown.map(head => head.own))
+    .forEach((j, i) => { if (j !== null) pair(localUnknown[i], bundleUnknown[j]); });
+
+  for (const [hiding, other] of [[local, bundle], [bundle, local]]) {
+    for (const head of hiding.heads.filter(h => !h.shown && free(h))) {
+      const candidates = other.heads.filter(h => h.shown && free(h)
+        && (head.femur === null || h.femur === null || h.femur === head.femur));
+      let mate = candidates.length === 1 ? candidates[0] : null;
+      if (candidates.length > 1) {
+        const taken = new Set(matchHeads(candidates.map(h => h.own), hiding.elimination).filter(k => k !== null));
+        const left = candidates.filter((_, k) => !taken.has(k));
+        if (left.length === 1) mate = left[0];
+      }
+      if (mate) pair(head, mate);
+    }
+  }
+
+  const hidden = side => side.heads.filter(head => !head.shown && free(head));
+  for (const l of hidden(local)) {
+    const b = hidden(bundle).find(head => l.femur === null || head.femur === null || head.femur === l.femur);
+    if (b) pair(l, b);
+  }
+  for (const l of hidden(local)) {
+    const b = hidden(bundle)[0];
+    if (b) pair(l, b, true);
+  }
+  return { pairs, unpaired: { local: local.heads.filter(free), bundle: bundle.heads.filter(free) } };
+}
+
+/**
+ * (Design §4.8; P13, P15, P21) The hand levels an import keeps for a film the library holds, from this library's
+ * (`local`) and the bundle's (`bundle`), each shaped like `handLevels` (heads with `withHeadOrigins` applied).
+ * - A code that is hand work on one side takes that side's level. On both sides, a code whose visibility or geometry
+ *   differs (sameGeometry, 1e-6) is a conflict, settled by `choice`: `'library'` takes this library's, `'bundle'` the
+ *   bundle's, `'newer'` the side whose `saved_at` (`localSavedAt`, `bundleSavedAt`) is the later that parses, this
+ *   library's on a tie or when a time does not parse.
+ * - Heads pair by femur, never by id or plain distance (P13): `basePool` is the base's `femoral_circles`, `localStudy`
+ *   and `bundleStudy` the two sides' study geometries, their `[x, y, r]` slots read as `{ center, radius }`. Paired
+ *   heads that differ (visibility or circle), and two hidden heads on different femurs, are a conflict; a paired head
+ *   takes the local code. Unpaired heads come in, local ones first, each under its own code when free, else the first
+ *   free one; when more than two would, the preferred side keeps all its heads, the other side's fill the free codes
+ *   (a head on a femur no kept head has, then shown before hidden, then FH1 before FH2) and the rest are dropped, each
+ *   adding its own code to `conflicts`.
+ * Returns `{ hand, from, conflicts }`: `hand` shaped like `handLevels` (copies), `from` each code's side (`'local'` or
+ * `'bundle'`), `conflicts` the codes the choice settled (a code can appear twice). Never mutates its arguments.
+ */
+export function combineHand({ local, bundle, choice, localSavedAt, bundleSavedAt, basePool = [], localStudy = null, bundleStudy = null }) {
+  const preferred = choice === 'library' ? 'local'
+    : choice === 'bundle' ? 'bundle'
+      : (bundleIsNewer(localSavedAt, bundleSavedAt) ? 'bundle' : 'local');
+  const sides = { local: local ?? {}, bundle: bundle ?? {} };
+  const taken = {};
+  const conflicts = [];
+
+  for (const code of LEVEL_CODES) {
+    if (kindOf(code) === 'circle') continue;
+    const mine = sides.local[code];
+    const theirs = sides.bundle[code];
+    if (!mine && !theirs) continue;
+    if (!theirs) taken[code] = { side: 'local', entry: mine };
+    else if (!mine) taken[code] = { side: 'bundle', entry: theirs };
+    else if (sameHandLevel(mine, theirs)) taken[code] = { side: 'local', entry: mine };
+    else {
+      conflicts.push(code);
+      taken[code] = { side: preferred, entry: preferred === 'local' ? mine : theirs };
+    }
+  }
+
+  const pool = (Array.isArray(basePool) ? basePool : []).map(slotDisc);
+  const { pairs, unpaired } = pairHeads(sideHeads('local', sides.local, pool, localStudy),
+    sideHeads('bundle', sides.bundle, pool, bundleStudy));
+  const heads = {};
+  for (const { local: l, bundle: b, forced } of pairs) {
+    const differs = forced || l.shown !== b.shown || (l.shown && !sameGeometry(l.entry.geometry ?? null, b.entry.geometry ?? null));
+    if (differs) conflicts.push(l.code);
+    heads[l.code] = differs && preferred === 'bundle' ? b : l;
+  }
+  const place = (head) => {
+    const code = heads[head.code] ? HEADS.find(c => !heads[c]) : head.code;
+    if (!code) return false;
+    heads[code] = head;
+    return true;
+  };
+  if (pairs.length + unpaired.local.length + unpaired.bundle.length <= HEADS.length) {
+    [...unpaired.local, ...unpaired.bundle].forEach(place);
+  } else {
+    const [kept, other] = preferred === 'local' ? [unpaired.local, unpaired.bundle] : [unpaired.bundle, unpaired.local];
+    kept.forEach(place);
+    const keptFemurs = new Set(pairs.flatMap(p => [p.local.femur, p.bundle.femur]).concat(kept.map(head => head.femur))
+      .filter(femur => femur !== null));
+    const rank = head => [head.femur !== null && !keptFemurs.has(head.femur) ? 0 : 1, head.shown ? 0 : 1, HEADS.indexOf(head.code)];
+    const order = [...other].sort((a, b) => {
+      const [ra, rb] = [rank(a), rank(b)];
+      return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2];
+    });
+    for (const head of order) if (!place(head)) conflicts.push(head.code);
+  }
+  for (const [code, head] of Object.entries(heads)) taken[code] = { side: head.side, entry: head.entry };
+
+  const hand = {};
+  const from = {};
+  for (const code of LEVEL_CODES) {
+    if (!taken[code]) continue;
+    hand[code] = structuredClone(taken[code].entry);
+    from[code] = taken[code].side;
+  }
+  return { hand, from, conflicts };
+}
+
+/**
+ * (Design §4.8, P15) The comment an import leaves: the bundle's when the local one is null or blank, else the newer
+ * side's (the later `saved_at` that parses; this library's on a tie or when a time does not parse). Trimmed; null when
+ * neither side has one.
+ */
+export function mergeComment({ local, bundle, localSavedAt, bundleSavedAt }) {
+  const mine = normalizeComment(local);
+  const theirs = normalizeComment(bundle);
+  if (mine === null || theirs === null) return mine ?? theirs;
+  return bundleIsNewer(localSavedAt, bundleSavedAt) ? theirs : mine;
 }

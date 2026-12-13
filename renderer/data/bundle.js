@@ -1,8 +1,9 @@
 // The annotation bundle's planner (spec 2026-10-15-annotation-bundle-export-import-design.md; plan Tasks 1 and 4): the
 // names of a bundle's folders, the plan of which studies an export writes where, and the plan of which studies an
-// import adds, updates and skips. Pure: no DOM, no store, no I/O, and nothing here mutates the records it is given.
-// The main process does the reading, hashing and writing; the screen hands this module what it read and applies what
-// it returns.
+// import adds, merges, flags and skips. (Plan 2026-12-12 Task 9, design §4.8) A film the library already holds is
+// merged by the hand-work rule (hand-merge.js), never replaced whole. Pure: no DOM, no store, no I/O, and nothing here
+// mutates the records it is given. The main process does the reading, hashing and writing; the screen hands this
+// module what it read and applies what it returns.
 //
 // An export is a folder, `spine-contour-export-YYYY-MM-DD-HHMM`, holding one subfolder per real study (its film, its
 // sidecar, its label record) and a manifest. Every name below is a file or folder name the main process accepts, and
@@ -12,6 +13,15 @@ import { STORE_VERSION, nextId, validate } from './persistence.js';
 import { labelFileName, normalizeComment, recordFlags } from './label-record.js';
 import { cleanFlags, mergeFlags, flagsInUse, librarySpelling } from './flags.js';
 import { fileStem, lastSegment, safeStem } from './labels.js';
+import {
+  recordProblem, handLevels, withHeadOrigins, mergeLevels, handShown, projectMerged, frameFits, reviewMoves, combineHand,
+  mergeComment,
+} from './hand-merge.js';
+import { hasModelResult, isHandPlaced } from './predictions.js';
+import { isReviewed } from './status.js';
+import { studyRegion, requestedRegion } from './cervical.js';
+import { projectionRegion } from './level-projection.js';
+import { LEVEL_CODES, kindOf, sameGeometry } from './levels.js';
 
 export const BUNDLE_SCHEMA = 'spinecontour.bundle/1';
 
@@ -131,12 +141,27 @@ export function exportMessage({ path, written, filmsMissing = [], notRead = [] }
 // The reasons an entry is skipped, in the order a toast names them.
 const ALREADY_IN_LIBRARY = 'already in the library';
 const BEING_EDITED = 'being edited';
+const RECORD_DAMAGED = 'annotation file damaged';
+const OUTSIDE_IMAGE = 'hand levels outside the image';
+const SEGMENTATION_MISSING = 'its saved segmentation is missing';
 const MALFORMED = 'malformed';
-const SKIP_REASONS = [ALREADY_IN_LIBRARY, BEING_EDITED, MALFORMED];
+const SKIP_REASONS = [ALREADY_IN_LIBRARY, BEING_EDITED, RECORD_DAMAGED, OUTSIDE_IMAGE, SEGMENTATION_MISSING, MALFORMED];
+
+// (HW25, P22) Why a matched film takes none of the bundle's levels.
+const BUNDLE_OUTSIDE = 'outside the image';
+const BUNDLE_DAMAGED = 'its annotation file is damaged';
 
 // The only names placeImport (bundle-io.js) accepts for a study's sidecar and calibration inside the bundle.
 const PREDICTION_FILE = 'prediction.json';
 const CALIBRATION_FILE = 'calibration.json';
+
+/**
+ * (Plan 2026-12-12 Task 9; design §3) The import prompt's options: `levels` takes the bundle's hand-edited levels,
+ * `marks` its review marks, `comments` its comments, `flags` its flags; `models` makes the bundle's stored result the
+ * base wherever it has one (replacing this library's); `conflict` settles a level edited on both sides: `'newer'`,
+ * `'library'` (this library's, P21) or `'bundle'`.
+ */
+export const DEFAULT_IMPORT_OPTIONS = Object.freeze({ levels: true, marks: true, comments: true, flags: true, models: false, conflict: 'newer' });
 
 // When the record was saved, as a time, or null when it has no `saved_at` or it does not parse (PB8: unparseable counts
 // as absent). Date.parse is handed strings only: it would read a number as a year.
@@ -144,6 +169,13 @@ function savedAt(record) {
   const saved = record?.saved_at;
   const time = typeof saved === 'string' ? Date.parse(saved) : Number.NaN;
   return Number.isNaN(time) ? null : time;
+}
+
+// (P15) Whether the bundle's record is the newer: both times parse and the bundle's is strictly later.
+function bundleSavedLater(bundleRecord, localRecord) {
+  const incoming = savedAt(bundleRecord);
+  const existing = savedAt(localRecord);
+  return incoming !== null && existing !== null && incoming > existing;
 }
 
 // The entry's study as `load-studies` would accept it: the record validate normalizes (ruling S7), or null when the
@@ -175,7 +207,7 @@ function findLocal(entry, study, locals, localHashes, localRecords) {
   if (byResult !== null) return byResult;
   const imageHash = entry.record?.image?.sha256;
   if (!isHash(imageHash)) return null;
-  return locals.find(local => local.fileName === study.fileName && localRecords?.[local.id]?.image_sha256 === imageHash) ?? null;
+  return locals.find(local => local.fileName === study.fileName && localRecords?.[local.id]?.record?.image?.sha256 === imageHash) ?? null;
 }
 
 // Of two entries on one local study, whether `a` is the one to apply (ruling S18): an entry with a record before one
@@ -187,17 +219,6 @@ function outranks(a, b) {
   return (savedAt(a.record) ?? -Infinity) > (savedAt(b.record) ?? -Infinity);
 }
 
-// Whether a matched entry replaces the local study's annotation (spec §5.4): the bundle has a record and the local study
-// has none, or both have one and the bundle's was saved strictly later. An unparseable time on either side is no time,
-// so two records are never compared on it (PB8).
-function bringsNewerRecord(entry, localRecord) {
-  if (!isObject(entry.record)) return false;
-  if (localRecord == null) return true;
-  const incoming = savedAt(entry.record);
-  const existing = savedAt(localRecord);
-  return incoming !== null && existing !== null && incoming > existing;
-}
-
 // (2026-11-16, study flags FL22) The flags an entry carries: its study's, else its label record's, the way `commentOf`
 // falls back to the record. Cleaned by the flag rules; an entry with none gives [].
 const flagsOf = (study, record) => {
@@ -205,9 +226,13 @@ const flagsOf = (study, record) => {
   return own.length > 0 ? own : recordFlags(record);
 };
 
-// What each entry is, before ids and names are given out: skipped (malformed, being edited, or already in the library)
-// or an add, or an update of one local study, or a flag (a matched film whose annotation stays but which gains flags).
-function decide(entries, locals, { localHashes, localRecords, editing }) {
+// (HW19, P14) Whether the local annotation file is damaged: it could not be read (refused, or it does not parse), or it
+// parses but recordProblem names something wrong with it.
+const localRecordDamaged = read => read?.status === 'damaged' || (read?.status === 'ok' && recordProblem(read.record) !== null);
+
+// What each entry is, before ids and names are given out: skipped (malformed, being edited, a damaged local file, or a
+// losing duplicate, already in the library), an add, or a match with one local study that planMatched settles.
+function decide(entries, locals, { localHashes, localRecords, unsaved }) {
   const found = entries.map(entry => {
     const study = trustedStudy(entry);
     if (study === null) return { malformed: true };
@@ -215,7 +240,7 @@ function decide(entries, locals, { localHashes, localRecords, editing }) {
     return { study, local };
   });
 
-  // One local study is updated from one entry: the one that outranks the others matched to it.
+  // One local study is merged from one entry: the one that outranks the others matched to it.
   const winners = new Map();
   found.forEach((item, index) => {
     if (!item.local) return;
@@ -226,17 +251,12 @@ function decide(entries, locals, { localHashes, localRecords, editing }) {
   return found.map((item, index) => {
     if (item.malformed) return { skip: MALFORMED };
     if (!item.local) return { add: item.study };
-    // A study open in the editor, or with a stashed editor, is left alone whatever the bundle holds; every entry on it
-    // says so, rather than naming all but one as already in the library.
-    if (editing?.has(item.local.id)) return { skip: BEING_EDITED };
+    // A study with unsaved edits, or whose annotation file is damaged, is left alone whatever the bundle holds; every
+    // entry on it says so, rather than naming all but one as already in the library.
+    if (unsaved.has(item.local.id)) return { skip: BEING_EDITED };
+    if (localRecordDamaged(localRecords?.[item.local.id])) return { skip: RECORD_DAMAGED };
     if (winners.get(item.local.id) !== index) return { skip: ALREADY_IN_LIBRARY };
-    if (bringsNewerRecord(entries[index], localRecords?.[item.local.id])) return { update: item.local, study: item.study };
-    // (FL22) The annotation is not replaced, but the winning entry's flags still reach the film when it has one the
-    // local list lacks. Being edited, malformed and losing duplicates returned above and bring none.
-    const local = cleanFlags(item.local.flags);
-    return mergeFlags(local, flagsOf(item.study, entries[index].record)).length > local.length
-      ? { flag: item.local, study: item.study }
-      : { skip: ALREADY_IN_LIBRARY };
+    return { match: item.local, study: item.study };
   });
 }
 
@@ -252,110 +272,325 @@ function skipName(entry, index) {
   return String(index);
 }
 
-// One action for placeImport (bundle-io.js): which of the entry's files go where. `labelFile` is the name the record is
-// written under in the library, or null when the entry has no record to place.
-function placement(kind, id, entry, labelFile, deleteLocalPrediction) {
+// One add's action for placeImport (bundle-io.js): which of the entry's files go where. `labelFile` is the name the
+// record is written under in the library, or null when the entry has no record to place.
+function placement(id, entry, labelFile) {
   return {
-    kind,
+    kind: 'add',
     dir: entry.dir,
     id,
     prediction: entry.has?.prediction ? PREDICTION_FILE : null,
-    deleteLocalPrediction,
+    deleteLocalPrediction: false,
     label: labelFile === null ? null : { from: entry.manifest.label, to: labelFile },
     calibration: entry.has?.calibration ? CALIBRATION_FILE : null,
   };
 }
 
+// The comment a study shows (spec §5.6, §5.7, ruling S17): the copy study.json carries, else the record's own.
+const commentOf = (study, record) => study.labelComment ?? normalizeComment(record?.comment);
+
+// (2026-10-19, final review) The view is taken only when the bundle names one: an Unknown view (null) in the bundle says
+// nothing about the patient position, so it keeps the view the local study has rather than wiping it.
+const namesView = view => typeof view === 'string' && view.trim() !== '';
+
+// (2026-11-16, ruling 18; the final review) Flags, each in the spelling the library already uses for it (`inUse`:
+// flagsInUse over the library as it was before the import), else the bundle's.
+const spelled = (flags, inUse) => flags.map(flag => librarySpelling(flag, inUse));
+const incomingFlags = (entry, inUse) => spelled(flagsOf(entry.study, entry.record), inUse);
+
+// The fields of a study a fast merge (no hand level to measure) keeps as they are.
+const resultOf = holder => ({ geometry: holder?.geometry ?? null, measurements: holder?.measurements ?? null, qc: holder?.qc ?? null });
+
+// qc with no model record: a film placed by hand (isHandPlaced) carries none.
+function withoutModels(qc) {
+  if (!isObject(qc)) return qc ?? null;
+  const { models: _models, model_versions: _versions, ...rest } = qc;
+  return rest;
+}
+
+// Two hand levels are the same when their visibility is and their geometry is (sameGeometry, 1e-6).
+const sameHandLevel = (a, b) => a.visible === b.visible && sameGeometry(a.geometry ?? null, b.geometry ?? null);
+
+// (Task 9 step 9) Whether the local record already holds every combined hand level: the other codes exactly, by code;
+// the heads as a set, each combined head matching a distinct local head of the same visibility and, when shown, the
+// same circle (1e-6), with the counts equal (a head's number may have changed).
+function recordHolds(held, combined) {
+  for (const code of LEVEL_CODES) {
+    if (kindOf(code) === 'circle') continue;
+    if (Boolean(held[code]) !== Boolean(combined[code])) return false;
+    if (held[code] && !sameHandLevel(held[code], combined[code])) return false;
+  }
+  const heads = levels => ['FH1', 'FH2'].filter(code => levels[code]).map(code => levels[code]);
+  const mine = heads(held);
+  const theirs = heads(combined);
+  if (mine.length !== theirs.length) return false;
+  const pairs = (from, into, taken = new Set(), i = 0) => i === from.length
+    || into.some((head, j) => !taken.has(j) && sameHandLevel(from[i], head) && pairs(from, into, new Set([...taken, j]), i + 1));
+  return pairs(theirs, mine);
+}
+
+const sameLine = (a, b) => (a ?? null) === null ? (b ?? null) === null
+  : isObject(b) && a.by === b.by && Array.isArray(a.codes) && Array.isArray(b.codes)
+    && a.codes.length === b.codes.length && a.codes.every((code, i) => code === b.codes[i]);
+
+// The later of two review dates (the first on a tie or when one does not parse).
+const laterMark = marks => marks.reduce((best, mark) => {
+  const time = Date.parse(mark.at);
+  return !Number.isNaN(time) && time > Date.parse(best.at) ? mark : best;
+});
+
 /**
- * Which of a bundle's studies an import adds, updates and skips (spec §5.3, §5.4), in manifest order.
- *   bundle       readBundle's result, `{ manifest, entries }`
+ * One matched film (design §4.8; plan Task 9 steps 2-9): a skip, an unchanged film (`already`, or flags only), or a
+ * merge item. `read` is the local record's read status, `facts` its stored result's facts (or null), `inUse` the
+ * library's flags. Returns `{ skip }`, `{ flag: true }` or `{ merge }`, each with `refused` (null, or why the bundle's
+ * levels were not taken) and, for a merge, `placesCalibration`.
+ */
+function planMatched({ entry, study, local, read, facts, options, inUse }) {
+  const localRecord = read?.status === 'ok' ? read.record : null;
+  const bundleRecord = isObject(entry.record) ? entry.record : null;
+  const bundleUsable = bundleRecord !== null && recordProblem(bundleRecord) === null;
+  const model = isObject(entry.model) ? entry.model : null;
+  const stored = facts?.geometry ?? null;
+
+  // Step 3's hand levels, each side's heads with the circle each hidden one hid (P13).
+  const localHand = localRecord ? withHeadOrigins(handLevels(localRecord), localRecord, stored) : {};
+  let bundleHand = options.levels && bundleUsable ? withHeadOrigins(handLevels(bundleRecord), bundleRecord, model?.geometry ?? null) : {};
+  let refused = options.levels && bundleRecord !== null && !bundleUsable ? BUNDLE_DAMAGED : null;
+
+  // Step 2: the base (HW13, P16).
+  let base;
+  if (options.models && model) base = 'bundle';
+  else if (hasModelResult(local) && stored) base = 'local';
+  else if (model) base = 'bundle';
+  else {
+    if (hasModelResult(local)) {
+      const region = studyRegion(local);
+      const shows = hand => handShown({ hand, region, carrier: local }).length > 0;
+      if (shows(localHand) || shows(bundleHand)) return { skip: SEGMENTATION_MISSING, refused };
+    }
+    base = 'none';
+  }
+
+  const named = namesView(study.view);
+  let baseGeometry = null;
+  let carrier;
+  let region = null;
+  let qcBase;
+  let studyPatch = {};
+  let image = null;
+  if (base === 'local') {
+    baseGeometry = stored;
+    carrier = local;
+    region = studyRegion(local);
+    qcBase = local.qc ?? null;
+    image = { width: facts.width, height: facts.height };
+  } else if (base === 'bundle') {
+    baseGeometry = model.geometry ?? null;
+    carrier = {
+      ...local, geometry: baseGeometry, predictionId: model.predictionId ?? null, qc: model.qc ?? null, region: study.region,
+      view: named ? study.view : local.view, anteriorSide: study.anteriorSide,
+    };
+    region = studyRegion(carrier);
+    qcBase = model.qc ?? null;
+    studyPatch = {
+      predictionId: model.predictionId ?? null, region: study.region, anteriorSide: study.anteriorSide, thumbnail: study.thumbnail,
+      processingError: null, processingErrorAt: null, ...(named ? { view: study.view } : {}),
+    };
+    image = { width: model.width, height: model.height };
+  } else {
+    qcBase = withoutModels(local.qc);
+    carrier = { ...local, predictionId: null, qc: qcBase, geometry: isHandPlaced(local) ? local.geometry : null };
+  }
+
+  // The frame guard (HW25, P3), against the base's image, for a side with a hand level the film would show. With no
+  // base it always passes.
+  if (image) {
+    const refusedBy = (hand, record) => handShown({ hand, region, carrier }).length > 0
+      && !frameFits({ hand, recorded: { width: record.image.width_px, height: record.image.height_px }, image });
+    if (localRecord && refusedBy(localHand, localRecord)) return { skip: OUTSIDE_IMAGE, refused };
+    if (bundleUsable && refusedBy(bundleHand, bundleRecord)) {
+      bundleHand = {};
+      refused = BUNDLE_OUTSIDE;
+    }
+  }
+
+  const combined = combineHand({
+    local: localHand, bundle: bundleHand, choice: options.conflict, localSavedAt: localRecord?.saved_at,
+    bundleSavedAt: bundleRecord?.saved_at, basePool: baseGeometry?.femoral_circles ?? [], localStudy: local.geometry ?? null,
+    bundleStudy: study.geometry ?? null,
+  });
+  if (base === 'none') {
+    const requested = requestedRegion(local);
+    region = requested !== 'auto' ? requested : projectionRegion({ region: 'auto', levels: combined.hand }, carrier);
+  }
+
+  // Step 4: the merge, over the heads' own previous film (P23).
+  const handHeads = ['FH1', 'FH2'].filter(code => combined.hand[code]);
+  const previous = handHeads.length > 0
+    ? (handHeads.some(code => combined.from[code] === 'local') ? local.geometry : study.geometry)
+    : (base === 'bundle' ? study.geometry : local.geometry);
+  const merged = mergeLevels({ base: baseGeometry, region, hand: combined.hand, previous: previous ?? null });
+  const shown = handShown({ hand: merged.hand, region, carrier });
+  const projected = shown.length > 0
+    ? projectMerged({ levels: merged.levels, model: merged.model, region, carrier, base: baseGeometry, hand: merged.hand })
+    : null;
+  const fast = projected ? null : resultOf(base === 'bundle' ? model : local);
+  const after = projected ?? fast.geometry;
+  if (base === 'none' && projected) studyPatch = { processingError: null, processingErrorAt: null, predictionId: null };
+
+  // Step 5: the bundle's calibration reference, only over a film with none a person reviewed (HW14).
+  const placesCalibration = Boolean(entry.has?.calibration) && !['corrected', 'cleared'].includes(local.calibration?.status);
+  if (placesCalibration) studyPatch = { ...studyPatch, calibration: study.calibration ?? null };
+  const calibration = placesCalibration ? study.calibration ?? null : local.calibration ?? null;
+
+  // Step 6: each side's review mark (HW10), tested without the levels that side's hand put there.
+  const sideCodes = side => LEVEL_CODES.filter(code => Object.keys(combined.from)
+    .some(old => combined.from[old] === side && (merged.rekey[old] ?? old) === code));
+  const moves = (side, before, beforeRegion) => {
+    const codes = sideCodes(side);
+    const exclude = shown.filter(code => codes.includes(code));
+    const heads = exclude.filter(code => kindOf(code) === 'circle').map(code => merged.hand[code]?.geometry).filter(Boolean);
+    return reviewMoves({ before: before ?? null, after, beforeRegion, afterRegion: region, exclude, handHeads: heads });
+  };
+  const marks = [];
+  if (isReviewed(local)) marks.push({ at: local.reviewedAt, side: 'local', moved: moves('local', local.geometry, studyRegion(local)) });
+  if (options.marks && isReviewed(study)) marks.push({ at: study.reviewedAt, side: 'bundle', moved: moves('bundle', study.geometry, studyRegion(study)) });
+  const surviving = marks.filter(mark => mark.moved.length === 0);
+  const reviewedAt = surviving.length > 0 ? laterMark(surviving).at : null;
+  const markLost = marks.length > 0 && surviving.length === 0;
+  const reviewMoved = markLost ? { by: 'import', codes: LEVEL_CODES.filter(code => marks.some(mark => mark.moved.includes(code))) }
+    : reviewedAt !== null ? null : (qcBase?.review_moved ?? null);
+
+  // Step 7: the comment and the flags.
+  const localComment = local.labelComment ?? null;
+  const comment = options.comments
+    ? mergeComment({ local: localComment, bundle: commentOf(study, bundleRecord), localSavedAt: localRecord?.saved_at, bundleSavedAt: bundleRecord?.saved_at })
+    : localComment;
+  const localFlags = cleanFlags(local.flags);
+  const flags = options.flags ? mergeFlags(local.flags, incomingFlags({ study, record: bundleRecord }, inUse)) : localFlags;
+  const flagsChange = flags.length > localFlags.length;
+
+  // Step 9: a film the bundle leaves as it is.
+  const unchanged = studyRegion({ ...local, ...studyPatch, geometry: after }) === studyRegion(local)
+    && reviewMoves({ before: local.geometry ?? null, after, beforeRegion: studyRegion(local), afterRegion: studyRegion(local), tolerance: 1e-6 }).length === 0
+    && recordHolds(localRecord ? handLevels(localRecord) : {}, combined.hand)
+    && comment === localComment && reviewedAt === (local.reviewedAt ?? null) && sameLine(reviewMoved, local.qc?.review_moved)
+    && (base !== 'bundle' || (local.predictionId ?? null) === (model.predictionId ?? null));
+  if (unchanged) return flagsChange ? { flag: true, refused } : { skip: ALREADY_IN_LIBRARY, refused };
+
+  // Steps 7-8: what the rewritten annotation file says (HW23, P10, P17).
+  const sides = Object.values(combined.from);
+  const writeRecord = localRecord !== null || bundleUsable;
+  const contributed = base === 'bundle' || sides.includes('bundle') || (comment !== null && comment !== normalizeComment(localComment))
+    || surviving.some(mark => mark.side === 'bundle');
+  const recordFrom = localRecord === null ? (bundleUsable ? bundleRecord : null)
+    : (bundleUsable && contributed && bundleSavedLater(bundleRecord, localRecord) ? bundleRecord : localRecord);
+  let imageRecord = null;
+  if (base === 'none' && writeRecord) {
+    imageRecord = sides.includes('local') ? localRecord : sides.includes('bundle') ? bundleRecord : (localRecord ?? bundleRecord);
+  }
+  return {
+    refused,
+    placesCalibration,
+    merge: {
+      id: local.id, addedAt: local.addedAt, fileName: local.fileName, entry: { ...entry, study }, planned: local,
+      studyLabelFile: local.labelFile ?? null, writeRecord, expect: localRecord !== null ? 'present' : 'missing',
+      expectedSavedAt: localRecord !== null ? (localRecord.saved_at ?? null) : null,
+      base, region, carrier, levels: merged.levels, model: merged.model, projected, fast, qcBase,
+      femoralHand: shown.includes('FH1') || shown.includes('FH2'), calibration, studyPatch,
+      reviewedAt, markLost, reviewMoved, comment, flags,
+      recordSavedAt: recordFrom?.saved_at ?? null, recordAppVersion: recordFrom?.app_version ?? null,
+      modelInfo: { name: qcBase?.models?.vertebrae ?? 'none', version: qcBase?.model_versions?.vertebrae ?? 'unknown' },
+      recordImage: imageRecord === null ? null : {
+        file: imageRecord.image.file ?? local.fileName, sha256: imageRecord.image.sha256,
+        width: imageRecord.image.width_px, height: imageRecord.image.height_px,
+      },
+      bundleLevelsRefused: refused,
+      conflicts: combined.conflicts,
+    },
+  };
+}
+
+/**
+ * Which of a bundle's studies an import adds, merges, flags and skips (spec §5.3; design §4.8; plan 2026-12-12 Task 9),
+ * in manifest order. A film the library already holds is never replaced whole: it is merged.
+ *   bundle       readBundle's result, `{ manifest, entries }` (each entry's `model` the facts of its stored result)
  *   studies      the library (demo studies are never matched)
  *   localHashes  `{ [id]: sha256|null }` the film digest of each local study the screen could read one for
- *   localRecords `{ [id]: { saved_at, image_sha256 }|null }` the label records of the local studies the rule needs
- *   editing      a Set of local ids open in edit mode or with a stashed editor
- *   now          reserved
- * Returns `{ add, update, flag, skip, actions }`:
+ *   localRecords `{ [id]: { status: 'ok', record } | { status: 'missing' } | { status: 'damaged' } }` the label
+ *                records of the local studies; a study with none read reads as missing
+ *   localFacts   `{ [id]: prediction-facts|null }` the facts of a local film's stored result, its own (P16)
+ *   unsaved      a Set of local ids with unsaved edits (HW12); absent reads as empty
+ *   options      DEFAULT_IMPORT_OPTIONS, or some of its keys over it
+ * Returns `{ add, merge, flag, skip, actions, conflicts, bundleLevelsRefused }`:
  *   add     `{ id, labelFile, entry }` per study to add: its new id (nextId over the library and the ids given so far),
  *           the label name its record is written under (null when it has no record) and the entry, whose `study` is the
  *           normalized record (S7)
- *   update  `{ id, labelFile, entry }` per local study to update: its id, the label name the record is written under
- *           (the study's own, else a fresh one, PB9) and the entry
- *   flag    `{ id, entry }` per local film the bundle matches whose annotation is not replaced (its record is not
- *           newer) but which gains at least one flag from the entry (FL22). Such an entry is not in `skip` and has no
- *           action: flags need no files placed. An entry being edited, malformed or a losing duplicate is never here
- *   skip    `{ fileName, reason }` per entry left out; reason is `already in the library`, `being edited` or `malformed`
- *   actions the placement list for bundle-io.js placeImport: an action per add and update (none per flag), in manifest order
+ *   merge   per film to merge, everything the confirm (Task 10) needs: `{ id, addedAt, fileName, entry, planned,
+ *           labelFile, studyLabelFile, writeRecord, expect, expectedSavedAt, base, region, carrier, levels, model,
+ *           projected, fast, qcBase, femoralHand, calibration, studyPatch, reviewedAt, markLost, reviewMoved, comment,
+ *           flags, recordSavedAt, recordAppVersion, modelInfo, recordImage, bundleLevelsRefused, conflicts }`
+ *   flag    `{ id, entry }` per matched film the bundle changes only by flags (FL22): no files, no measure
+ *   skip    `{ fileName, reason }` per entry left out, reason one of SKIP_REASONS
+ *   actions the placement list for bundle-io.js placeImport, in manifest order: an action per add, and per merge
+ *           that places the bundle's stored result (a bundle base) or its calibration reference
+ *   conflicts            the number of codes the conflict choice settled, over the merges
+ *   bundleLevelsRefused  `{ fileName, reason }` per matched film whose bundle levels were refused, whatever it ended as
  * Matching is by film hash and never by file name alone. Nothing in the arguments is changed.
  */
-export function planImport({ bundle, studies, localHashes, localRecords, editing } = {}) {
+export function planImport({ bundle, studies, localHashes, localRecords, localFacts, unsaved = new Set(), options = DEFAULT_IMPORT_OPTIONS } = {}) {
   const entries = Array.isArray(bundle?.entries) ? bundle.entries : [];
   const library = Array.isArray(studies) ? studies : [];
   const locals = library.filter(study => study?.source === 'real');
-  const decisions = decide(entries, locals, { localHashes, localRecords, editing });
+  const chosen = { ...DEFAULT_IMPORT_OPTIONS, ...(options ?? {}) };
+  const inUse = flagsInUse(library);
+  const decisions = decide(entries, locals, { localHashes, localRecords, unsaved: unsaved ?? new Set() });
 
   const given = [...library]; // for nextId: the library, then a stub per id given out
   const taken = new Set(library.map(study => study?.labelFile).filter(name => typeof name === 'string' && name !== ''));
-  const plan = { add: [], update: [], flag: [], skip: [], actions: [] };
+  const plan = { add: [], merge: [], flag: [], skip: [], actions: [], conflicts: 0, bundleLevelsRefused: [] };
 
   decisions.forEach((decision, index) => {
     const entry = entries[index];
     if (decision.skip) {
       plan.skip.push({ fileName: skipName(entry, index), reason: decision.skip });
-    } else if (decision.flag) {
-      plan.flag.push({ id: decision.flag.id, entry: { ...entry, study: decision.study } });
-    } else if (decision.add) {
+      return;
+    }
+    if (decision.add) {
       const id = nextId(given);
       given.push({ id, source: 'real' });
       const labelFile = isObject(entry.record) ? labelFileName(fileStem(decision.add.fileName), taken) : null;
       if (labelFile !== null) taken.add(labelFile);
       plan.add.push({ id, labelFile, entry: { ...entry, study: decision.add } });
-      plan.actions.push(placement('add', id, entry, labelFile, false));
+      plan.actions.push(placement(id, entry, labelFile));
+      return;
+    }
+    const local = decision.match;
+    const outcome = planMatched({
+      entry, study: decision.study, local, read: localRecords?.[local.id], facts: localFacts?.[local.id] ?? null, options: chosen, inUse,
+    });
+    if (outcome.refused) plan.bundleLevelsRefused.push({ fileName: local.fileName, reason: outcome.refused });
+    if (outcome.skip) {
+      plan.skip.push({ fileName: skipName(entry, index), reason: outcome.skip });
+    } else if (outcome.flag) {
+      plan.flag.push({ id: local.id, entry: { ...entry, study: decision.study } });
     } else {
-      const local = decision.update;
-      // The bundle's record goes over the local study's own record file; a study with none is given a fresh name (PB9).
-      const labelFile = typeof local.labelFile === 'string' && local.labelFile !== ''
-        ? local.labelFile : labelFileName(fileStem(local.fileName), taken);
-      taken.add(labelFile);
-      plan.update.push({ id: local.id, labelFile, entry: { ...entry, study: decision.study } });
-      // A bundle study with no sidecar replaces a result that had one (a hand-placed film over a model result): the
-      // local sidecar goes, or the record would point at a result it no longer has (ruling S8). But only when the
-      // bundle's study names a different result (S21): the exporter keeps `predictionId` in study.json even when it
-      // could not read the sidecar, and a sidecar stored under the same `predictionId` still matches the study the
-      // update leaves behind, so deleting it would lose the model's image and mask for good.
-      const retiresSidecar = local.predictionId != null && !entry.has?.prediction
-        && decision.study.predictionId !== local.predictionId;
-      plan.actions.push(placement('update', local.id, entry, labelFile, retiresSidecar));
+      const item = outcome.merge;
+      // The merged record goes over the study's own record file; a study with none is given a fresh name (PB9) when a
+      // record will be written.
+      const own = typeof local.labelFile === 'string' && local.labelFile !== '' ? local.labelFile : null;
+      const labelFile = own ?? (item.writeRecord ? labelFileName(fileStem(local.fileName), taken) : null);
+      if (labelFile !== null) taken.add(labelFile);
+      plan.merge.push({ ...item, labelFile });
+      plan.conflicts += item.conflicts.length;
+      const prediction = item.base === 'bundle' ? PREDICTION_FILE : null;
+      const calibration = outcome.placesCalibration ? CALIBRATION_FILE : null;
+      if (prediction !== null || calibration !== null) {
+        plan.actions.push({ kind: 'update', dir: entry.dir, id: local.id, prediction, deleteLocalPrediction: false, label: null, calibration });
+      }
     }
   });
   return plan;
-}
-
-// The comment a study shows (spec §5.6, §5.7, ruling S17): the copy study.json carries, else the record's own.
-const commentOf = (study, record) => study.labelComment ?? normalizeComment(record?.comment);
-
-// The fields an update takes from the bundle's study (spec §5.7), besides the label file the plan names. The local
-// study keeps its id, filePath, addedAt, name, workspaceFolder, subjectId, timepoint, filmDate, note and clinical.
-// Its flags are kept too, and the bundle's new ones follow them (study flags spec 4.7): `flags` is not in this list
-// because it is merged, never replaced.
-const UPDATED_FIELDS = [
-  'view', 'region', 'anteriorSide', 'predictionId', 'processingError', 'processingErrorAt', 'measurements', 'geometry',
-  'qc', 'calibration', 'thumbnail', 'reviewedAt',
-];
-
-// (2026-10-19, final review) The view is taken only when the bundle names one: an Unknown view (null) in the bundle says
-// nothing about the patient position, so it keeps the view the local study has rather than wiping it. A named view
-// replaces the local one, as every other field in the list does.
-const namesView = view => typeof view === 'string' && view.trim() !== '';
-
-// (2026-11-16, ruling 18; the final review) The entry's flags, each in the spelling the library already uses for it
-// (`inUse`: flagsInUse over the library as it was before the import), else the bundle's.
-const incomingFlags = (entry, inUse) => flagsOf(entry.study, entry.record).map(flag => librarySpelling(flag, inUse));
-
-function updatedStudy(local, { labelFile, entry }, inUse) {
-  const patch = Object.fromEntries(UPDATED_FIELDS.map(field => [field, entry.study[field]]));
-  if (!namesView(patch.view)) patch.view = local.view;
-  const flags = mergeFlags(local.flags, incomingFlags(entry, inUse));
-  return { ...local, ...patch, labelComment: commentOf(entry.study, entry.record), labelFile, flags };
 }
 
 function addedStudy({ id, labelFile, entry }, inUse) {
@@ -366,34 +601,48 @@ function addedStudy({ id, labelFile, entry }, inUse) {
 }
 
 /**
- * The library after an import: each update patched into its local study (spec §5.7) and each add appended at the end
- * (§5.6), as new objects; a study the plan does not touch keeps its reference. `placedIds` are the ids placeImport
- * reported placed (PB5); an action that was not placed is not applied. Every add and update by default. A `flag` item
- * (FL22) patches only the film's `flags`, the local list then the bundle's new ones, and needs no placement. No local
- * flag is removed by an update or a flag item. (2026-11-16, ruling 18) An incoming flag that matches one in use in the
- * library before the import takes the library's spelling, for an add as for an update or a flag item; a local film's
- * own spelling still wins for that film (mergeFlags keeps the local list's).
+ * The library after an import: each merge's patch (built by the confirm, Task 10) over its local study, each flag
+ * item's flags merged in, and each add appended at the end (§5.6), as new objects; a study the plan does not touch
+ * keeps its reference. Adds are gated by `placedIds`, the ids placeImport reported placed (PB5; every add by default).
+ * Merges are gated by `merged` only, a Map from id to the study patch: a merge item in it is applied whether or not it
+ * had an action (most local-base merges have none), and one not in it is not applied. A `flag` item (FL22) patches only
+ * the film's `flags`, the local list then the bundle's new ones, and needs no placement; no local flag is removed.
+ * (2026-11-16, ruling 18) An incoming flag that matches one in use in the library before the import takes the library's
+ * spelling; a local film's own spelling still wins for that film (mergeFlags keeps the local list's).
  */
-export function applyImport(studies, plan, placedIds) {
+export function applyImport(studies, plan, placedIds, merged) {
   const placed = placedIds == null ? null : new Set(placedIds);
-  const wanted = item => placed === null || placed.has(item.id);
   const inUse = flagsInUse(studies ?? []);
-  const updates = new Map((plan?.update ?? []).filter(wanted).map(item => [item.id, item]));
+  const patches = merged instanceof Map ? merged : new Map();
+  const merging = new Set((plan?.merge ?? []).map(item => item.id).filter(id => patches.has(id)));
   const flagItems = new Map((plan?.flag ?? []).map(item => [item.id, item]));
   const patched = (studies ?? []).map(study => {
-    if (updates.has(study?.id)) return updatedStudy(study, updates.get(study.id), inUse);
+    if (merging.has(study?.id)) return { ...study, ...patches.get(study.id) };
     const item = flagItems.get(study?.id);
     return item === undefined ? study
       : { ...study, flags: mergeFlags(study.flags, incomingFlags(item.entry, inUse)) };
   });
-  return [...patched, ...(plan?.add ?? []).filter(wanted).map(item => addedStudy(item, inUse))];
+  const adds = (plan?.add ?? []).filter(item => placed === null || placed.has(item.id));
+  return [...patched, ...adds.map(item => addedStudy(item, inUse))];
 }
 
-/** The line the import prompt shows (spec §5.5, ruling S16): what the plan does, and that the films stay in the folder. */
+const count = list => (Array.isArray(list) ? list.length : 0);
+
+/**
+ * (Ruling P8) The line the import prompt shows: `Import from <folder>: ` and its clauses, each only when its count is
+ * above 0, joined with ` · `: `<m> to merge` (with ` (<c> conflict|conflicts)` when c > 0), `<f> flags only`,
+ * `<a> to add`, `<s> to skip`; then `.`, and, when there are films to add, that the films stay in the folder (S16).
+ */
 export function importPromptText(plan, dir) {
-  const flagging = plan.flag?.length > 0 ? `${plan.flag.length} to flag, ` : '';
-  return `Import from ${lastSegment(dir)}: ${plan.add.length} to add, ${plan.update.length} to update, ${flagging}${plan.skip.length} to skip. `
-    + 'The films stay in this folder, so keep it where it is.';
+  const merging = count(plan.merge);
+  const conflicts = plan.conflicts ?? 0;
+  const adding = count(plan.add);
+  const clauses = [];
+  if (merging > 0) clauses.push(`${merging} to merge${conflicts > 0 ? ` (${conflicts} ${plural(conflicts, 'conflict', 'conflicts')})` : ''}`);
+  if (count(plan.flag) > 0) clauses.push(`${plan.flag.length} flags only`);
+  if (adding > 0) clauses.push(`${adding} to add`);
+  if (count(plan.skip) > 0) clauses.push(`${plan.skip.length} to skip`);
+  return `Import from ${lastSegment(dir)}: ${clauses.join(' · ')}.${adding > 0 ? ' The films stay in this folder, so keep it where it is.' : ''}`;
 }
 
 // 'already in the library: a, b; being edited: c': the skipped names grouped by reason, the known reasons in their
@@ -408,24 +657,46 @@ function skipSummary(skipped) {
   return reasons.filter(reason => byReason.has(reason)).map(reason => `${reason}: ${byReason.get(reason).join(', ')}`).join('; ');
 }
 
+// ` · <n> <label>: a (reason), b (reason)`, five names then `, …`; '' for an empty list.
+const LISTED = 5;
+function namedClause(list, label) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  const names = list.slice(0, LISTED).map(({ fileName, reason }) => `${fileName} (${reason})`);
+  return ` · ${list.length} ${label}: ${names.join(', ')}${list.length > LISTED ? ', …' : ''}`;
+}
+
+// What the conflict clause says each choice kept (P21).
+const KEPT = { newer: 'the newer level', library: 'this library\'s', bundle: 'the bundle\'s' };
+
 /**
- * The toast an import ends with (spec §5.8): `Imported 10 studies, updated 2, skipped 3 (already in the library: a, b;
- * being edited: c)`, then, only when present, the studies that came without a film and where an import stopped (ruling
- * S19). `result` is `{ added, updated, skipped: [{ fileName, reason }], withoutFilm: string[], stoppedAt: { fileName,
- * message }|null }`. `flagged` (default 0) is the films that only gained flags; it is named only when above 0. `recordsFailed` (default 0) is the touched films whose label record
- * could not take their flags (study flags, ruling 14); it is named only when above 0, before the stopped-at clause.
+ * The toast an import ends with (spec §5.8, plan 2026-12-12 Task 9): `Imported 10 studies, merged 2, skipped 3
+ * (already in the library: a, b; being edited: c)`, `flagged F` after the merged count when above 0, then, each only
+ * when present: the films back in To Review, the conflicts the choice settled, the films not merged and those without
+ * the bundle's levels (`{ fileName, reason }` each, five named), the studies that came without a film, the touched
+ * films whose label record could not take their flags (ruling 14) and where an import stopped (ruling S19).
  */
-export function importMessage({ added, updated, flagged = 0, recordsFailed = 0, skipped = [], withoutFilm = [], stoppedAt = null }) {
-  let text = `Imported ${added} ${plural(added, 'study', 'studies')}, updated ${updated}${flagged > 0 ? `, flagged ${flagged}` : ''}, skipped ${skipped.length}`;
+export function importMessage({
+  added, merged, flagged = 0, unreviewed = 0, conflicts = 0, choice = 'newer', notMerged = [], bundleLevelsRefused = [],
+  recordsFailed = 0, skipped = [], withoutFilm = [], stoppedAt = null,
+}) {
+  let text = `Imported ${added} ${plural(added, 'study', 'studies')}, merged ${merged}${flagged > 0 ? `, flagged ${flagged}` : ''}, skipped ${skipped.length}`;
   if (skipped.length > 0) text += ` (${skipSummary(skipped)})`;
+  if (unreviewed > 0) text += ` · ${unreviewed} back in To Review`;
+  if (conflicts > 0) text += ` · ${conflicts} ${plural(conflicts, 'conflict', 'conflicts')} settled: kept ${KEPT[choice] ?? KEPT.newer}`;
+  text += namedClause(notMerged, 'not merged');
+  text += namedClause(bundleLevelsRefused, 'without the bundle\'s levels');
   if (withoutFilm.length > 0) text += ` · ${withoutFilm.length} without film (${withoutFilm.join(', ')})`;
   if (recordsFailed > 0) text += ` · the label record could not be updated for ${recordsFailed} ${plural(recordsFailed, 'film', 'films')}`;
   if (stoppedAt) text += ` · stopped at ${stoppedAt.fileName}: ${stoppedAt.message} Import the bundle again to continue.`;
   return text;
 }
 
-/** The toast for a plan with nothing to add or update (spec §5.5): `Nothing to import: already in the library: a, b`. */
+/**
+ * The toast for a plan with nothing to add, merge or flag (spec §5.5): `Nothing to import: already in the library: a,
+ * b`, then the films whose bundle levels were refused, as importMessage names them.
+ */
 export function nothingToImportMessage(plan) {
   const reasons = skipSummary(plan.skip);
-  return reasons === '' ? 'Nothing to import' : `Nothing to import: ${reasons}`;
+  const text = reasons === '' ? 'Nothing to import' : `Nothing to import: ${reasons}`;
+  return text + namedClause(plan.bundleLevelsRefused, 'without the bundle\'s levels');
 }
