@@ -1,19 +1,22 @@
 // Hand work through re-runs and imports (design docs/superpowers/specs/2026-12-12-hand-work-reruns-import-design.md
-// §2, §4.1; plan 2026-12-12 Task 2). A level the person moved, placed or hid keeps its place; every other level takes
-// the current model's result. This module says what hand work is (HW8), reads it from a label record, merges it over a
-// model result (§4.1, P23 for the femoral heads), projects the merge with the model's anchors (HW17), guards the frame
-// (HW25) and builds the rewritten record (§4.4). The run core (screens/analysis.js segmentStudy) and the import planner
-// (data/bundle.js) both call it.
+// §2, §4.1; plan 2026-12-12 Tasks 2 and 3). A level the person moved, placed or hid keeps its place; every other level
+// takes the current model's result. This module says what hand work is (HW8), reads it from a label record, merges it
+// over a model result (§4.1, P23 for the femoral heads), projects the merge with the model's anchors (HW17), guards the
+// frame (HW25), builds the rewritten record (§4.4), tests whether the reviewed levels moved (HW9) and says whether a
+// film holds unsaved edits (HW12, §4.6). The run core (screens/analysis.js segmentStudy), the Re-segment batch and the
+// import planner (data/bundle.js) call it.
 //
 // Pure: no DOM, no store, no I/O. Nothing here mutates its arguments, and nothing it returns shares a point array with
 // them. Points are [x, y] in pixels of the stored image, origin top-left.
 
 import {
-  LEVEL_CODES, kindOf, levelsFromGeometry, filmTypeDefaults, matchHeads, headsInStep, levelPoints,
+  LEVEL_CODES, kindOf, levelsFromGeometry, filmTypeDefaults, matchHeads, headsInStep, levelPoints, pointsWithin,
+  sameGeometry, hasCentroid,
 } from './levels.js';
 import { recordLevels, recordHeadModels, toLabelRecord, isPlainRecord } from './label-record.js';
 import { projectGeometry, projectsLevel } from './level-projection.js';
 import { levelContours } from './contours.js';
+import { studyRegion } from './cervical.js';
 
 const HEADS = ['FH1', 'FH2'];
 const NOT_A_RECORD = 'not a label record';
@@ -295,4 +298,102 @@ export function mergedRecord({ levels, model, region, comment, study, image, mod
     ? levelContours(mask.pixels, mask.width, mask.height, mask.labels, { levels, model })
     : Object.fromEntries(LEVEL_CODES.map(code => [code, null]));
   return toLabelRecord({ editor, study, image, model: modelInfo, appVersion, savedAt, contours });
+}
+
+// ---------- the review test (HW9) ----------
+
+/** (HW9) How far a reviewed point, or a head's radius, may move and still be where it was reviewed, in pixels. */
+export const REVIEW_TOLERANCE = 2;
+
+// The circles of a levels map's two heads (as levelsFromGeometry or recordLevels give them) as `{ center, radius }`.
+const headCircles = levels => HEADS.map(code => levels[code]).filter(Boolean).map(({ center, radius }) => ({ center, radius }));
+
+// Whether every circle of `from` pairs with a distinct circle of `into`, its centre within `tolerance` (Euclidean) and
+// its radius too, over every assignment (there are at most two of each), so the better pairing is taken.
+function pairsInto(from, into, tolerance, taken = new Set(), i = 0) {
+  if (i === from.length) return true;
+  return into.some((circle, j) => !taken.has(j) && centreDistance(from[i], circle) <= tolerance
+    && Math.abs(from[i].radius - circle.radius) <= tolerance && pairsInto(from, into, tolerance, new Set([...taken, j]), i + 1));
+}
+
+// (HW9) Whether the heads the reviewer saw are still where they were, as a set, never by slot: every shown head that is
+// not a hand head pairs with a distinct reviewed head, and no more reviewed heads are left over than there are hand
+// heads. Each hand circle takes out one shown circle equal to it (1e-6).
+function headsStayed({ was, now, hands, tolerance }) {
+  const shown = headCircles(now);
+  for (const hand of hands) {
+    const k = shown.findIndex(circle => sameDisc(circle, hand));
+    if (k >= 0) shown.splice(k, 1);
+  }
+  const reviewed = headCircles(was);
+  return pairsInto(shown, reviewed, tolerance) && reviewed.length - shown.length <= hands.length;
+}
+
+/**
+ * (HW9) The codes whose levels moved between the film a reviewer saw (`before`) and the film now (`after`), both study
+ * geometries read as the study reads them (`levelsFromGeometry`), in LEVEL_CODES order. `exclude` is the hand codes the
+ * film shows, left out; `handHeads` the shown hand heads' circles (`{ center, radius }`).
+ * - A change of region moves every code placed on either side.
+ * - Otherwise each code that is not a head is moved unless its two levels agree within `tolerance` (`pointsWithin`: a
+ *   level or a part present on one side only is moved).
+ * - The heads are compared as a set (`headsStayed`); when they fail, FH1 and FH2 are moved.
+ * @returns {string[]}
+ */
+export function reviewMoves({ before, after, beforeRegion, afterRegion, exclude = [], handHeads = [], tolerance = REVIEW_TOLERANCE }) {
+  const was = levelsFromGeometry(before ?? null);
+  const now = levelsFromGeometry(after ?? null);
+  const counted = LEVEL_CODES.filter(code => !exclude.includes(code));
+  if (beforeRegion !== afterRegion) return counted.filter(code => was[code] != null || now[code] != null);
+  const moved = new Set(counted.filter(code => kindOf(code) !== 'circle' && !pointsWithin(code, was[code], now[code], tolerance)));
+  const hands = handHeads.map(discOf).filter(Boolean);
+  if (!headsStayed({ was, now, hands, tolerance })) HEADS.forEach(code => moved.add(code));
+  return counted.filter(code => moved.has(code));
+}
+
+// ---------- the unsaved rule (HW12, §4.6) ----------
+
+// A level as the unsaved test compares it: a centroid body (C7) without its centroid part, since the study never holds a
+// placed one (levels.js bodyFrom) while the record keeps it; one left with no part at all is null.
+function withoutCentroid(code, geometry) {
+  if (geometry == null || !hasCentroid(code)) return geometry ?? null;
+  const { centroid: _centroid, ...parts } = geometry;
+  return Object.values(parts).every(part => part == null) ? null : parts;
+}
+
+// Two lists of head circles are one set: as many of each, paired one to one within 1e-6.
+const sameHeadSet = (a, b) => a.length === b.length && pairsInto(a, b, SAME_EPS);
+
+/**
+ * (§4.6) Whether edits were committed to the film after its last save: some level the study's projection covers
+ * (`projectsLevel` against an editor `{ region: studyRegion(study) }`) shows something other than both the old model's
+ * level (`oldModel`, a study geometry or null) and the annotation file's (`record`, parsed, or null; its level counts
+ * when visible and placed, else null). Null equals null. C7 is compared without its centroid part. The heads are
+ * compared as sets (1e-6), never by slot. A study showing the model an old re-run left is not unsaved. Only
+ * `hasUnsavedEdits` calls it.
+ */
+export function hasCommittedEdits({ study, oldModel, record }) {
+  const shown = levelsFromGeometry(study?.geometry ?? null);
+  const model = levelsFromGeometry(oldModel ?? null);
+  const read = recordLevels(record);
+  const saved = Object.fromEntries(LEVEL_CODES.map(code => [code, read[code]?.visible && read[code].geometry ? read[code].geometry : null]));
+  const editor = { region: studyRegion(study) };
+  const covered = LEVEL_CODES.filter(code => projectsLevel(code, editor, study));
+  const edited = covered.some((code) => {
+    if (kindOf(code) === 'circle') return false;
+    const now = withoutCentroid(code, shown[code]);
+    return !sameGeometry(now, withoutCentroid(code, model[code])) && !sameGeometry(now, withoutCentroid(code, saved[code]));
+  });
+  if (edited) return true;
+  if (!covered.some(code => kindOf(code) === 'circle')) return false;
+  const heads = headCircles(shown);
+  return !sameHeadSet(heads, headCircles(model)) && !sameHeadSet(heads, headCircles(saved));
+}
+
+/**
+ * (HW12) THE unsaved rule, for re-runs, the Re-segment batch and imports: the film's editor holds edits (`held`), or its
+ * qc says landmark edits were committed and some were committed after the last save (`hasCommittedEdits`). A
+ * discarded, never-saved film shows the old model, so it is not unsaved.
+ */
+export function hasUnsavedEdits({ held, study, oldModel, record }) {
+  return Boolean(held) || (study?.qc?.manual_edits?.landmarks === true && hasCommittedEdits({ study, oldModel, record }));
 }

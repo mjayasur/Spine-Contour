@@ -19,7 +19,7 @@ import { describeProcessor, processorTitle } from '../data/processing.js';
 import { WAIT_FOR_BATCH } from '../data/batch.js';
 import { inferenceView, unsupportedViewReason } from '../data/inference-view.js';
 import { studyName, defaultName } from '../data/labels.js';
-import { displayStatus, isReviewed, reviewedLabel, reviewBlockedReason } from '../data/status.js';
+import { displayStatus, isReviewed, reviewedLabel, reviewBlockedReason, reviewPatch } from '../data/status.js';
 import { statusBadge, unsupportedViewBadge } from '../components/status-badge.js';
 import { failureReason, failureTitle } from '../data/failure.js';
 import { mountMeasurements } from '../components/measurements.js';
@@ -1166,6 +1166,8 @@ export function render(state) {
   // has none yet: the zero-change record of the stored state (renderer/level-editor.js writeReviewRecord, which skips a
   // study with a record or with level edits open or stashed, R40). The mark is set first and neither waits for nor
   // depends on the write (R41); the write says how it went in a toast.
+  // (Plan 2026-12-12 Task 3, HW11) Marking also clears the review_moved line a re-run or an import left (reviewPatch);
+  // unmarking leaves qc as it is.
   function toggleReviewed() {
     const live = getState();
     const open = currentStudy(live);
@@ -1174,7 +1176,7 @@ export function render(state) {
     if (reviewBlockedReason({ study: open, running: live.running, pending })) return;
     const reviewedAt = isReviewed(open) ? null : new Date().toISOString();
     setState((state) => ({
-      studies: state.studies.map((study) => (study.id === open.id ? { ...study, reviewedAt } : study)),
+      studies: state.studies.map((study) => (study.id === open.id ? { ...study, ...reviewPatch(study, reviewedAt) } : study)),
     }));
     if (reviewedAt) writeReviewRecord(open.id);
   }

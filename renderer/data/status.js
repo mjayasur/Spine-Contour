@@ -17,11 +17,54 @@ import { piResidual, RESIDUAL_LIMIT } from './measurements.js';
 import { studyRegion } from './cervical.js';
 import { isQueued } from './batch.js';
 import { isHandPlaced } from './predictions.js';
+import { rowName } from './levels.js';
 
 export { RESIDUAL_LIMIT };
 export const CONFIDENCE_LIMIT = 0.6;
 // Review threshold, not an estimate of measurement accuracy.
 export const S1_CONFIDENCE_LIMIT = 0.6;
+
+// ---------- the review_moved line (plan 2026-12-12 Task 3; design HW11, ruling P5) ----------
+
+// The free-form qc key a re-run or an import writes when a film loses its review mark: `{ by, codes }`, `by` 'rerun' or
+// 'import', `codes` the level codes that moved (FH1, not Head 1). The persistence validator keeps qc whole.
+export const REVIEW_MOVED = 'review_moved';
+const MOVED_BY = ['rerun', 'import'];
+
+/** `qc` with the review_moved line set: a new object, `codes` copied. */
+export function withReviewMoved(qc, by, codes) {
+  return { ...(qc ?? {}), [REVIEW_MOVED]: { by, codes: [...codes] } };
+}
+
+/**
+ * The review_moved reason line, or null when qc carries none a run or an import wrote. Each code is named as the
+ * level panel names its row (`rowName`): `Re-run moved L3, L4 since the review — check them`, `L3 differs from the
+ * reviewed film — check it`, `Re-run moved Head 1 since the review — check it`.
+ * @returns {string|null}
+ */
+export function reviewMovedText(qc) {
+  const moved = qc?.[REVIEW_MOVED];
+  if (!moved || !MOVED_BY.includes(moved.by) || !Array.isArray(moved.codes)) return null;
+  const names = moved.codes.filter(code => typeof code === 'string' && code !== '').map(rowName);
+  if (!names.length) return null;
+  const list = names.join(', ');
+  const one = names.length === 1;
+  return moved.by === 'rerun'
+    ? `Re-run moved ${list} since the review — check ${one ? 'it' : 'them'}`
+    : `${list} ${one ? 'differs' : 'differ'} from the reviewed film — check ${one ? 'it' : 'them'}`;
+}
+
+/**
+ * What Mark reviewed writes (HW11): the mark, and qc without the review_moved line when marking. Unmarking, and a qc
+ * that has no line, keep `study.qc` as it is (the same object).
+ * @returns {{reviewedAt: string|null, qc: object|null|undefined}}
+ */
+export function reviewPatch(study, reviewedAt) {
+  const qc = study?.qc;
+  if (typeof reviewedAt !== 'string' || !qc || !Object.hasOwn(qc, REVIEW_MOVED)) return { reviewedAt, qc };
+  const { [REVIEW_MOVED]: _line, ...rest } = qc;
+  return { reviewedAt, qc: rest };
+}
 
 export function landmarkReviewReasons(qc) {
   const reasons = [];
@@ -80,6 +123,9 @@ export function reviewReasons(study) {
   if (piResidual(study.measurements) > RESIDUAL_LIMIT) {
     reasons.unshift('Parameters inconsistent — check S1 and femoral landmarks.');
   }
+  // (Plan 2026-12-12 Task 3, HW11) The line that says what moved since the review comes first.
+  const moved = reviewMovedText(study.qc);
+  if (moved) reasons.unshift(moved);
   return reasons;
 }
 

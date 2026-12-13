@@ -1,6 +1,6 @@
-// Hand work through re-runs and imports (plan 2026-12-12 Task 2; design §2 HW8, HW17, HW25 and §4.1; ruling P23): what
-// hand work is, reading it from a label record, the merge over a new model result, the projection with the model's
-// anchors, the frame guard and the rewritten record. Pure: every fixture is inline (the label record example is read
+// Hand work through re-runs and imports (plan 2026-12-12 Tasks 2 and 3; design §2 HW8, HW9, HW12, HW17, HW25 and §4.1,
+// §4.6; ruling P23): what hand work is, reading it from a label record, the merge over a new model result, the projection
+// with the model's anchors, the frame guard, the rewritten record, the 2 px review test and the unsaved rule. Pure: every fixture is inline (the label record example is read
 // from docs/, as test/label-record.test.js reads it). In the comments a circle is written [x, y, r]: inside
 // `femoral_circles` that is the stored slot; a `modelCircle` or a hand head's circle is { center: [x, y], radius: r }.
 import { test } from 'node:test';
@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   isHandEntry, recordProblem, handLevels, withHeadOrigins, mergeLevels, handShown, projectMerged, frameFits,
-  mergedRecord,
+  mergedRecord, REVIEW_TOLERANCE, reviewMoves, hasCommittedEdits, hasUnsavedEdits,
 } from '../renderer/data/hand-merge.js';
 import { LABEL_SCHEMA, recordLevels, recordHeadModels } from '../renderer/data/label-record.js';
 import { matchHeads, headsInStep, levelsFromGeometry, levelPoints, revertLevel } from '../renderer/data/levels.js';
@@ -583,4 +583,186 @@ test('the merge never mutates its inputs', () => {
   assert.notEqual(merged.levels.L1.geometry.superior, base.vertebrae.L1.superior);
   assert.notEqual(merged.levels.FH1.geometry, hand.FH1.geometry);
   assert.equal(Object.values(merged.levels).some(entry => 'modelCircle' in entry), false, 'no model circle reaches the levels');
+});
+
+// ---------- the review test (HW9) ----------
+
+// `geometry` with L3's corners shifted by (dx, dy).
+function shiftL3(geometry, dx, dy = 0) {
+  const out = structuredClone(geometry);
+  const shift = ([x, y]) => [x + dx, y + dy];
+  const l3 = out.vertebrae.L3;
+  out.vertebrae.L3 = { ...l3, superior: l3.superior.map(shift), inferior: l3.inferior.map(shift) };
+  return out;
+}
+const review = (before, after, more = {}) => reviewMoves({ before, after, beforeRegion: 'lumbar', afterRegion: 'lumbar', ...more });
+
+test('reviewMoves: 1.9 px kept, 2.1 px moved, a 1.5/1.5 diagonal moved', () => {
+  const before = lumbarWithL3();
+  assert.equal(REVIEW_TOLERANCE, 2);
+  assert.deepEqual(review(before, structuredClone(before)), []);
+  assert.deepEqual(review(before, shiftL3(before, 1.9)), []);
+  assert.deepEqual(review(before, shiftL3(before, 0, -2)), [], 'exactly 2 px is kept');
+  assert.deepEqual(review(before, shiftL3(before, 2.1)), ['L3']);
+  assert.deepEqual(review(before, shiftL3(before, 1.5, 1.5)), ['L3'], 'Euclidean: 2.12 px');
+  assert.deepEqual(review(before, shiftL3(before, 1.5, 1.5), { tolerance: 3 }), [], 'the tolerance is a parameter');
+});
+
+test('reviewMoves: a level that appears or disappears is moved, a partial endplate gaining a part too', () => {
+  assert.deepEqual(review(lumbarGeometry(), lumbarWithL3()), ['L3'], 'appears');
+  assert.deepEqual(review(lumbarWithL3(), lumbarGeometry()), ['L3'], 'disappears');
+  const partial = lumbarWithL3();
+  partial.vertebrae.L3 = { ...partial.vertebrae.L3, inferior: null, quadrilateral: null };
+  assert.deepEqual(review(partial, lumbarWithL3()), ['L3'], 'gains its inferior endplate');
+  assert.deepEqual(review(lumbarWithL3(), partial), ['L3'], 'loses it');
+  const noS1 = lumbarWithL3();
+  noS1.s1_superior = null;
+  assert.deepEqual(review(lumbarWithL3(), noS1), ['S1']);
+  assert.deepEqual(review(lumbarWithL3(), { ...lumbarWithL3(), t4_centroid: [5, 5] }), ['T4'], 'T4 counts on a lumbar film');
+});
+
+test('reviewMoves: excluded hand codes are left out', () => {
+  const before = lumbarWithL3();
+  const after = structuredClone(before);
+  after.vertebrae.L4 = { ...after.vertebrae.L4, ...moved(10, 70) };
+  assert.deepEqual(review(before, after), ['L4']);
+  assert.deepEqual(review(before, after, { exclude: ['L4'] }), []);
+  delete after.vertebrae.L3;
+  assert.deepEqual(review(before, after, { exclude: ['L4'] }), ['L3'], 'only the excluded code is left out');
+});
+
+test('a head swap is not a move', () => {
+  const before = heads([[100, 500, 40], [300, 500, 40]]);
+  assert.deepEqual(review(before, heads([[300, 501, 40], [101, 500, 40]])), []);
+  assert.deepEqual(review(before, heads([[300, 501, 41.5], [101, 500, 40]])), [], 'a radius within 2 px');
+  assert.deepEqual(review(before, heads([[300, 501, 42.5], [101, 500, 40]])), ['FH1', 'FH2'], 'a radius 2.5 px off');
+  assert.deepEqual(review(before, heads([[303, 500, 40], [100, 500, 40]])), ['FH1', 'FH2'], 'a centre 3 px off');
+});
+
+test('a hand head dragged toward the other femur is not a move', () => {
+  // Task 2's fixture ('an edited head dragged toward the other femur keeps its own femur'), re-run on the same model.
+  const base = heads([[300, 500, 50], [320, 505, 48]]);
+  const previous = heads([[315, 500, 50], [320, 505, 48]]);
+  const hand = { FH1: shownHead([315, 500, 50], [300, 500, 50]) };
+  const carrier = { id: 'carrier', region: 'lumbar', predictionId: 'p1', qc: { models: { vertebrae: 'hrnet' } }, geometry: base };
+  const run = (model) => {
+    const merged = mergeLevels({ base: model, region: 'lumbar', hand, previous });
+    const projected = projectMerged({ ...merged, region: 'lumbar', carrier: { ...carrier, geometry: model }, base: model });
+    const exclude = handShown({ hand: merged.hand, region: 'lumbar', carrier });
+    const handHeads = exclude.filter(code => merged.hand[code].visible)
+      .map(code => ({ center: merged.hand[code].geometry.center, radius: merged.hand[code].geometry.radius }));
+    return { exclude, handHeads, moves: reviewMoves({ before: previous, after: projected, beforeRegion: 'lumbar', afterRegion: 'lumbar', exclude, handHeads }) };
+  };
+  const same = run(base);
+  assert.deepEqual(same.exclude, ['FH1']);
+  assert.deepEqual(same.handHeads, [{ center: [315, 500], radius: 50 }]);
+  assert.deepEqual(same.moves, []);
+  // The untouched head still counts: 5 px on the next run is a move
+  assert.deepEqual(run(heads([[300, 500, 50], [325, 505, 48]])).moves, ['FH2']);
+});
+
+test('a hand head is left out and the model head still counts', () => {
+  const handHeads = [{ center: [100, 500], radius: 40 }];
+  const before = heads([[100, 500, 40], [300, 500, 40]]);
+  assert.deepEqual(review(before, heads([[100, 500, 40], [301, 500, 40]]), { exclude: ['FH1'], handHeads }), []);
+  assert.deepEqual(review(before, heads([[100, 500, 40], [305, 500, 40]]), { exclude: ['FH1'], handHeads }), ['FH2']);
+  assert.deepEqual(review(before, heads([[305, 500, 40], [100, 500, 40]]), { exclude: ['FH2'], handHeads }), ['FH1']);
+  // The hand head moved since the review (it is excluded): only the model head is compared.
+  assert.deepEqual(review(before, heads([[150, 500, 40], [300, 500, 40]]), { exclude: ['FH1'], handHeads: [{ center: [150, 500], radius: 40 }] }), []);
+  // A model head the reviewer saw is gone: more reviewed heads left over than hand heads.
+  assert.deepEqual(review(before, heads([[100, 500, 40]]), { exclude: ['FH1'], handHeads }), ['FH2']);
+  // A new model head is not a hand head.
+  assert.deepEqual(review(heads([[100, 500, 40]]), before, { exclude: ['FH1'], handHeads }), ['FH2']);
+});
+
+test('reviewMoves: a region change moves every code shown', () => {
+  const geometry = lumbarGeometry();
+  assert.deepEqual(reviewMoves({ before: geometry, after: structuredClone(geometry), beforeRegion: 'lumbar', afterRegion: 'full_spine' }),
+    ['L1', 'L2', 'L4', 'L5', 'S1', 'FH1', 'FH2']);
+  assert.deepEqual(reviewMoves({ before: geometry, after: cervicalBase(), beforeRegion: 'lumbar', afterRegion: 'cervical', exclude: ['L4', 'C3'] }),
+    ['C2', 'C4', 'C5', 'C6', 'C7', 'T1', 'L1', 'L2', 'L5', 'S1', 'FH1', 'FH2']);
+});
+
+test('an unchanged cervical film has no moves, and neither has an unchanged full-spine film', () => {
+  for (const [region, base] of [['cervical', cervicalBase()], ['full_spine', fullSpineBase()]]) {
+    assert.equal(levelsFromGeometry(base).C7.centroid, null, 'precondition: the study never reads C7\'s centroid');
+    assert.deepEqual(reviewMoves({ before: base, after: structuredClone(base), beforeRegion: region, afterRegion: region }), [], region);
+    // The same film after a run that kept a hand level elsewhere: projected, with the model's anchors.
+    const carrier = { id: 'carrier', region, predictionId: 'p1', qc: { models: { vertebrae: 'hrnet' } }, geometry: base };
+    const merged = mergeLevels({ base, region, hand: { C4: handBody(moved(10, 50)) }, previous: base });
+    const projected = projectMerged({ ...merged, region, carrier, base });
+    assert.deepEqual(reviewMoves({ before: base, after: projected, beforeRegion: region, afterRegion: region }), ['C4'], region);
+    assert.deepEqual(reviewMoves({ before: base, after: projected, beforeRegion: region, afterRegion: region, exclude: ['C4'] }), [], region);
+  }
+});
+
+// ---------- the unsaved rule (§4.6) ----------
+
+const cornersOf = g => ({ sa: g.superior[0], sp: g.superior[1], ia: g.inferior[0], ip: g.inferior[1] });
+const segmentedHead = (id, [x, y, r]) => ({ id, state: 'segmented', source: 'model', edited_points: [], center: [x, y], radius: r, rim: null, model_circle: null });
+// A lumbar study over lumbarWithL3's film (the old model), its L4 showing `l4` (the editor shape).
+function editedStudy(l4, { landmarks = true, circles = null } = {}) {
+  const geometry = lumbarWithL3();
+  geometry.vertebrae = { ...geometry.vertebrae, L4: { ...l4, quadrilateral: null } };
+  if (circles) geometry.femoral_circles = circles;
+  return { id: 'SP-9001', region: 'lumbar', predictionId: 'p1', qc: { models: { vertebrae: 'hrnet' }, manual_edits: { landmarks, femoral: false } }, geometry };
+}
+// The annotation file, its L4 saved at `l4` (edited from the model's) and its heads the model's.
+const savedL4 = l4 => ({
+  levels: { L4: { state: 'edited', source: 'annotator', edited_points: ['sa', 'sp', 'ia', 'ip'], corners: cornersOf(l4), model_corners: cornersOf(body(10, 70)), contour: null } },
+  femoral_heads: [segmentedHead(1, [10, 140, 5]), segmentedHead(2, [20, 140, 5])],
+});
+const MODEL_L4 = moved(10, 70, 0);
+const SAVED_L4 = moved(10, 70, 6);
+const COMMITTED_L4 = moved(10, 70, 12);
+
+test('hasCommittedEdits: an edit committed after the last save is unsaved', () => {
+  const oldModel = lumbarWithL3();
+  assert.equal(hasCommittedEdits({ study: editedStudy(COMMITTED_L4), oldModel, record: savedL4(SAVED_L4) }), true);
+  assert.equal(hasCommittedEdits({ study: editedStudy(COMMITTED_L4), oldModel, record: null }), true, 'never saved');
+  const headMoved = editedStudy(SAVED_L4, { circles: [[10, 140, 5], [26, 140, 5]] });
+  assert.equal(hasCommittedEdits({ study: headMoved, oldModel, record: savedL4(SAVED_L4) }), true, 'a head moved after the save');
+});
+
+test('hasCommittedEdits: a study showing the saved hand level, or a model left by an old re-run, is not', () => {
+  const oldModel = lumbarWithL3();
+  const record = savedL4(SAVED_L4);
+  assert.equal(hasCommittedEdits({ study: editedStudy(SAVED_L4), oldModel, record }), false, 'the saved hand level');
+  assert.equal(hasCommittedEdits({ study: editedStudy(MODEL_L4), oldModel, record }), false, 'the model, left by an old re-run');
+  assert.equal(hasCommittedEdits({ study: editedStudy(SAVED_L4, { circles: [[20, 140, 5], [10, 140, 5]] }), oldModel, record }), false,
+    'heads compare as a set: the other slot order is no edit');
+  const outside = editedStudy(SAVED_L4);
+  outside.geometry.vertebrae.C3 = body(10, 30);
+  assert.equal(hasCommittedEdits({ study: outside, oldModel, record }), false, 'a level the lumbar projection does not cover');
+});
+
+test('a saved C7 with a placed centroid is not unsaved', () => {
+  const study = { id: 'SP-9002', region: 'cervical', predictionId: 'p1', qc: { models: { vertebrae: 'cervical_hrnet' }, manual_edits: { landmarks: true } }, geometry: cervicalBase() };
+  const c7 = body(10, 110);
+  const oldModel = cervicalBase();
+  oldModel.vertebrae.C7 = body(16, 110);  // the model's C7 elsewhere
+  const placed = { levels: { C7: { state: 'manual', source: 'annotator', edited_points: ['sa', 'sp', 'ia', 'ip', 'centroid'],
+    corners: cornersOf(c7), model_corners: null, centroid: [15, 20], model_centroid: null, contour: null } } };
+  assert.equal(levelsFromGeometry(study.geometry).C7.centroid, null, 'precondition: the study never shows the placed centroid');
+  assert.equal(hasCommittedEdits({ study, oldModel, record: placed }), false);
+  const untouched = { levels: { C7: { state: 'segmented', source: 'model', edited_points: [], corners: cornersOf(c7), model_corners: null, contour: null } } };
+  assert.equal(hasCommittedEdits({ study, oldModel: cervicalBase(), record: untouched }), false, 'an untouched model C7 with no record centroid');
+  // A C7 placed as its centroid alone: the study holds no C7 corners, and the record's C7 without its centroid is null.
+  const centroidOnly = { ...study, geometry: { ...cervicalBase(), c7_centroid: [15, 20],
+    vertebrae: { ...cervicalBase().vertebrae, C7: { superior: null, inferior: null, quadrilateral: null } } } };
+  const placedCentroid = { levels: { C7: { state: 'manual', source: 'annotator', edited_points: ['centroid'],
+    corners: { sa: null, sp: null, ia: null, ip: null }, model_corners: null, centroid: [15, 20], model_centroid: null, contour: null } } };
+  assert.equal(hasCommittedEdits({ study: centroidOnly, oldModel, record: placedCentroid }), false, 'a centroid-only C7');
+  const later = { ...study, geometry: { ...cervicalBase(), vertebrae: { ...cervicalBase().vertebrae, C7: body(13, 110) } } };
+  assert.equal(hasCommittedEdits({ study: later, oldModel, record: placed }), true, 'a C7 corner moved after the save still counts');
+});
+
+test('hasUnsavedEdits: a held editor; a committed edit; a discarded never-saved film is not', () => {
+  const oldModel = lumbarWithL3();
+  assert.equal(hasUnsavedEdits({ held: true, study: editedStudy(MODEL_L4, { landmarks: false }), oldModel, record: null }), true, 'a held editor');
+  assert.equal(hasUnsavedEdits({ held: false, study: editedStudy(COMMITTED_L4), oldModel, record: null }), true, 'a committed edit');
+  assert.equal(hasUnsavedEdits({ held: false, study: editedStudy(MODEL_L4), oldModel, record: null }), false, 'discarded: the old model shows');
+  assert.equal(hasUnsavedEdits({ held: false, study: editedStudy(COMMITTED_L4, { landmarks: false }), oldModel, record: null }), false,
+    'no committed edits: whatever the levels');
+  assert.equal(hasUnsavedEdits({ held: false, study: { ...editedStudy(COMMITTED_L4), qc: null }, oldModel, record: null }), false, 'no qc');
 });
