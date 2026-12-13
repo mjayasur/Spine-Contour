@@ -120,3 +120,33 @@ test('importBundle is gated by persistence; exportBundle, readBundle and hashFil
   assert.equal(imports, 0);
   assert.deepEqual(reached, [['exportBundle', { parent: 'C:/out' }], ['readBundle', 'C:/out/b'], ['hashFilms', ['C:/films/a.dcm']]]);
 });
+
+// Appended by hand-work-reruns Task 4 (P20). The stored-result backup and settle channels write to the data folder,
+// so they are gated like every other write; the two reads still reach the bridge. Runs after the tests above, so
+// persistence is already off.
+test('after disablePersistence, backupPredictions and settlePredictionBackups reject without touching the bridge; the reads still reach it', async () => {
+  const { backupPredictions, settlePredictionBackups, readLabelRecord, predictionFacts, persistenceDisabledReason } = await import('../renderer/api.js');
+  const reason = persistenceDisabledReason();
+  assert.ok(reason, 'precondition: persistence is already disabled by the first test');
+  let writes = 0;
+  const reads = [];
+  await withWindow({
+    spineContour: {
+      backupPredictions: async () => { writes += 1; return {}; },
+      settlePredictionBackups: async () => { writes += 1; return {}; },
+      readLabelRecord: async (name) => { reads.push(['label', name]); return { status: 'missing' }; },
+      predictionFacts: async (id) => { reads.push(['facts', id]); return null; },
+    },
+  }, async () => {
+    await assert.rejects(backupPredictions(['SP-1000']), (err) => {
+      assert.match(err.message, /not being saved/);
+      assert.ok(err.message.includes(reason));
+      return true;
+    });
+    await assert.rejects(settlePredictionBackups({ restore: ['SP-1000'], discard: [] }), /not being saved/);
+    assert.deepEqual(await readLabelRecord('a.label.json'), { status: 'missing' });
+    assert.equal(await predictionFacts('SP-1000'), null);
+  });
+  assert.equal(writes, 0);
+  assert.deepEqual(reads, [['label', 'a.label.json'], ['facts', 'SP-1000']]);
+});

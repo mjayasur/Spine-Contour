@@ -5,7 +5,7 @@ const fsPromises = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic } = require('./store-io.js');
+const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, sidecarFacts, backupFile, settleBackup } = require('./store-io.js');
 const { isStudyId, isLabelFileName, exportBundle, readBundle, hashFiles, placeImport } = require('./bundle-io.js');
 const { scanFolder } = require('./scan-folder.js');
 const { postForm, normalizePerformance, normalizeProcessors } = require('./backend-client.cjs');
@@ -383,6 +383,46 @@ ipcMain.handle('load-label-record', (_event, name) => readJsonOrNull(labelPath(n
 ipcMain.handle('save-label-record', async (_event, name, record) => {
   if (!record || typeof record !== 'object') throw new Error('Nothing to save.');
   await writeJsonAtomic(labelPath(name), record);
+});
+
+// (hand-work-reruns) Missing versus damaged: `{ status: 'missing' | 'damaged' | 'ok', record? }`. Never rejects; a name
+// labelPath refuses is damaged.
+ipcMain.handle('read-label-record', async (_event, name) => {
+  let file;
+  try { file = labelPath(name); } catch (_error) { return { status: 'damaged' }; }
+  const result = await readJsonStatus(file);
+  return result.status === 'ok' ? { status: 'ok', record: result.value } : { status: result.status };
+});
+
+// A stored result's id, image size and geometry, read without handing its images to the renderer. Never rejects:
+// a missing, unreadable or unparsable sidecar and an invalid id are all null.
+ipcMain.handle('prediction-facts', async (_event, id) => {
+  try { return sidecarFacts(await readJsonOrNull(predictionPath(id))); } catch (_error) { return null; }
+});
+
+// (P20) A film's own stored result copied aside before an import places the bundle's over it, then put back or dropped
+// once the import settles. The copy sits beside the sidecar, so nothing lists predictions/ and a backup left behind is
+// never read. Neither handler rejects; each id's outcome is in the answer.
+const backupPath = id => `${predictionPath(id)}.import-backup`;
+
+ipcMain.handle('backup-predictions', async (_event, ids) => {
+  const out = {};
+  for (const id of Array.isArray(ids) ? ids : []) {
+    try { out[id] = await backupFile(predictionPath(id), backupPath(id)); } catch (_error) { out[id] = 'failed'; }
+  }
+  return out;
+});
+
+ipcMain.handle('settle-prediction-backups', async (_event, request) => {
+  const out = {};
+  const settle = async (ids, op) => {
+    for (const id of Array.isArray(ids) ? ids : []) {
+      try { out[id] = await settleBackup(predictionPath(id), backupPath(id), op); } catch (_error) { out[id] = 'failed'; }
+    }
+  };
+  await settle(request && request.restore, 'restore');
+  await settle(request && request.discard, 'discard');
+  return out;
 });
 
 // Same terms as delete-prediction: a record that is already gone is the outcome the caller wanted

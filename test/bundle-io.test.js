@@ -674,7 +674,7 @@ test('readBundle parses a named sidecar and calibration: one that does not parse
   assert.deepEqual(byDir.gone.has, { prediction: false, calibration: false, film: false });
   // Parsed, checked and dropped: the renderer never sees a sidecar or a calibration (PB2).
   for (const e of entries) {
-    assert.deepEqual(Object.keys(e).sort(), ['dir', 'filmPath', 'has', 'manifest', 'problems', 'record', 'study'], e.dir);
+    assert.deepEqual(Object.keys(e).sort(), ['dir', 'filmPath', 'has', 'manifest', 'model', 'problems', 'record', 'study'], e.dir);
   }
   assert.doesNotMatch(JSON.stringify(entries), /image_png|run-1|corrected/);
 });
@@ -1042,4 +1042,29 @@ test('placeImport rejects the whole call for a bundle folder that is not an abso
   }
   assert.deepEqual(await readdir(lib.paths.predictions), [], 'nothing was placed');
   assert.deepEqual(await place(bundle, lib, []), { placed: [], skipped: [], failed: null });
+});
+
+test('readBundle passes the bundle sidecar facts through as model', async () => {
+  const header = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0);
+  header.writeUInt32BE(13, 8);
+  header.write('IHDR', 12, 'ascii');
+  header.writeUInt32BE(2, 16);
+  header.writeUInt32BE(3, 20);
+  const geometry = { levels: { L1: { corners: [[0, 0], [1, 0], [1, 1], [0, 1]] } } };
+  const sidecar = { prediction_id: 'pred-7', image_png: header.toString('base64'), geometry, measurements: { SS: 31 }, qc: {} };
+  const dir = await writeBundle(
+    [row(), row({ dir: 'b', source_id: 'SP-1001', film: null, film_sha256: null, prediction: null, label: null, calibration: null })],
+    {
+      'a/study.json': JSON.stringify({ id: 'SP-1000' }),
+      'a/prediction.json': JSON.stringify(sidecar),
+      'b/study.json': JSON.stringify({ id: 'SP-1001' }),
+    });
+  const { entries } = await readBundle(dir);
+  assert.equal(entries[0].model.width, 2);
+  assert.equal(entries[0].model.height, 3);
+  assert.equal(entries[0].model.predictionId, 'pred-7');
+  assert.deepEqual(entries[0].model.geometry, geometry);
+  assert.equal(entries[0].has.prediction, true);
+  assert.equal(entries[1].model, null);
 });
