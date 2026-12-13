@@ -10,6 +10,9 @@ import { regionRunReason } from './cervical.js';
 import { selectedVisible, isSegmented } from './parameters.js';
 import { studyName } from './labels.js';
 import { inferenceView, unsupportedViewReason } from './inference-view.js';
+// (Plan 2026-12-12 Task 6) levels.js imports neither this module nor data/status.js. data/status.js is never imported
+// here: it imports isQueued from this module, and the import would form a cycle.
+import { rowName } from './levels.js';
 
 // The toast's naming rule, as data/pairing.js applies it: up to five names, then an ellipsis.
 const NAME_CAP = 5;
@@ -112,6 +115,34 @@ export function batchMessage(batch) {
   const cancelled = batch.cancelled ?? 0;
   if (cancelled) text += `${SEP}${cancelled} cancelled`;
   if (batch.skipped > cancelled) text += `${SEP}${batch.skipped - cancelled} skipped (deleted, or segmented meanwhile)`;
+  return text;
+}
+
+/**
+ * (Hand work through re-runs and imports, plan 2026-12-12 Task 6; design HW22, ruling P12) What an interactive re-run
+ * says, from its outcome: `kept` the hand levels the film shows, `review` 'kept' or 'lost' when it was reviewed,
+ * `moved` the codes that cost it the mark (named as the level panel names its rows: FH1 reads Head 1), and
+ * `recordWarning` the bare reason its annotation file was not updated. Null when there is nothing to say (no hand
+ * level kept, not reviewed, the file updated or none): a first segmentation stays silent, as today. Never starts with
+ * `Could not` (tools/smoke/run-and-wait.js reads that prefix as a failed run).
+ * @returns {string|null}
+ */
+export function rerunToastText({ kept = 0, review, moved = [], recordWarning } = {}) {
+  const reviewed = review === 'kept' || review === 'lost';
+  if (kept === 0 && !reviewed && !recordWarning) return null;
+  const names = moved.map(rowName).join(', ');
+  let text = 'Re-ran segmentation.';
+  if (kept > 0) {
+    text += ` Your ${kept} hand-edited ${kept === 1 ? 'level was' : 'levels were'} kept`;
+    if (review === 'kept') text += '; the film stays reviewed.';
+    else if (review === 'lost') text += `; ${names} moved, so the film is back in To Review.`;
+    else text += '.';
+  } else if (review === 'kept') {
+    text += ' The film stays reviewed.';
+  } else if (review === 'lost') {
+    text += ` ${names} moved, so the film is back in To Review.`;
+  }
+  if (recordWarning) text += ` The annotation file was not updated: ${recordWarning}.`;
   return text;
 }
 

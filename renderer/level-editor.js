@@ -39,7 +39,7 @@ import { cleanFlags, sameFlagList } from './data/flags.js';
 import { levelContours } from './data/contours.js';
 import { studyRegion, validAnteriorSide } from './data/cervical.js';
 import { isHandPlaced } from './data/predictions.js';
-import { isReviewed } from './data/status.js';
+import { isReviewed, REVIEW_IMPORTING } from './data/status.js';
 import { fileStem } from './data/labels.js';
 import { windowFor, forgetFilmWindow } from './film-window.js';
 
@@ -233,6 +233,11 @@ export async function enterLevelEditor(studyId) {
   const state = getState();
   const study = studyOf(state, studyId);
   if (!study || state.openId !== studyId || state.levelEditor || state.running === studyId || entering === studyId) return;
+  // (Plan 2026-12-12 Task 6, P19) A bundle import may rewrite this film's levels and annotation file: edit mode waits.
+  if (state.flagsBusy === 'import') {
+    showToast(REVIEW_IMPORTING);
+    return;
+  }
   let editor = stash.get(studyId) ?? null;
   if (editor) {
     stash.delete(studyId);
@@ -432,6 +437,11 @@ export async function saveLevelEdits() {
   if (!study) return;
   if (study.source === 'demo') {
     showToast(DEMO_NOTE);
+    return;
+  }
+  // (Plan 2026-12-12 Task 6, P19) Nor is a file written while a bundle import runs: it may be writing this one.
+  if (state.flagsBusy === 'import') {
+    showToast(REVIEW_IMPORTING);
     return;
   }
   if (!canSave(editor)) return;

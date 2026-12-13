@@ -5,6 +5,7 @@ import { el, mount } from '../dom.js';
 import { getState, setState, subscribe } from '../store.js';
 import {
   predict, calibrate, saveCsv, savePrediction, loadPrediction, persistenceDisabledReason, readFile, selectFile, decodeFilm,
+  measure, readLabelRecord, predictionFacts,
 } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { toCsv } from '../data/csv.js';
@@ -12,14 +13,18 @@ import { loadStudyImages, disposeStudyImages, thumbnailDataUri, bitmapFromBase64
 import { cropRaw, defaultWindow, rawFromDecoded } from '../viewer/window-level.js';
 import { normalizeMarks, regionForMarks } from '../data/crop-marks.js';
 import { mountViewer, recordPrediction, forgetPrediction, getPrediction, commitGeometry, replaceMeasured } from '../components/viewer.js';
-import { configureLevelEditor, forgetLevelEditor, requestExit, writeReviewRecord } from '../level-editor.js';
+import {
+  configureLevelEditor, forgetLevelEditor, requestExit, writeReviewRecord, labelWritesIdle, replaceLabelRecord, editorHoldsEdits,
+} from '../level-editor.js';
 import { configureFilmWindow, forgetFilmWindow, windowNeedsDecode, redecodeKeptWindow } from '../film-window.js';
 import { describeModels } from '../data/models.js';
 import { describeProcessor, processorTitle } from '../data/processing.js';
-import { WAIT_FOR_BATCH } from '../data/batch.js';
+import { WAIT_FOR_BATCH, rerunToastText } from '../data/batch.js';
 import { inferenceView, unsupportedViewReason } from '../data/inference-view.js';
 import { studyName, defaultName } from '../data/labels.js';
-import { displayStatus, isReviewed, reviewedLabel, reviewBlockedReason, reviewPatch } from '../data/status.js';
+import {
+  displayStatus, isReviewed, reviewedLabel, reviewBlockedReason, reviewPatch, withReviewMoved, REVIEW_IMPORTING,
+} from '../data/status.js';
 import { statusBadge, unsupportedViewBadge } from '../components/status-badge.js';
 import { failureReason, failureTitle } from '../data/failure.js';
 import { mountMeasurements } from '../components/measurements.js';
@@ -27,6 +32,12 @@ import { mountLevelEditor } from '../components/level-editor.js';
 import { mountClinicalData } from '../components/clinical-data.js';
 import { calibrationForStudy } from '../calibration.js';
 import { preferReviewedCalibration } from '../data/calibration.js';
+import {
+  recordProblem, handLevels, withHeadOrigins, mergeLevels, handShown, projectMerged, frameFits, mergedRecord, reviewMoves,
+  hasUnsavedEdits,
+} from '../data/hand-merge.js';
+import { measureRequest, measuredGeometry } from '../data/measure-request.js';
+import { appVersion } from '../data/label-record.js';
 import { findNeighbour, findPosition } from '../data/find.js';
 import { FRESH_VIEW } from '../data/demo-visibility.js';
 import {
@@ -108,8 +119,10 @@ export function failedRunNote(open, { unsupported, status }, previewNote = '') {
 // return and the batch would count that turn as a failure. A film later in the queue is free: its turn reads the
 // region afresh. A stopping batch starts no further turn. Edit mode locks both (ruling R21: the change wipes the
 // levels under the editor), and a demo study has no film to run. `what` is 'region' or 'orientation', for the title.
+// (Plan 2026-12-12 Task 6, P19) A bundle import locks both while it runs: it may rewrite this film's result.
 export function regionLock(open, state, what = 'region') {
   if (!open || open.source !== 'real') return { locked: true, title: '' };
+  if (state.flagsBusy === 'import') return { locked: true, title: REVIEW_IMPORTING };
   if (state.editing) return { locked: true, title: `Finish editing before changing the ${what}` };
   const batch = state.batch;
   const turn = state.running === open.id || Boolean(batch && !batch.stopping && batch.ids.indexOf(open.id) === batch.done);
@@ -286,6 +299,18 @@ async function relocateFilm(study) {
 // here for both. In batch mode there is no relocate picker, no toast, no image-cache write for a
 // study that is not on screen, and the bytes read from disk are not parked; every message the
 // interactive path toasts becomes the outcome instead. Interactive callers ignore the outcome.
+//
+// (Hand work through re-runs and imports, plan 2026-12-12 Task 6; design §4.5) Every run keeps hand work (HW24): the
+// film's annotation file is read before the run, its hand levels are merged over the new model result and measured once,
+// the review mark is kept only when nothing the reviewer saw moved, and the file is rewritten to describe the merged film.
+// Outcomes, each field added only when it applies (a film with no file and no mark gives `{ ok: true }`, as before):
+// - `{ ok: true, kept?, review?, moved?, recordWarning?, warning? }`: `kept` the hand levels the film shows (hidden ones
+//   included), `review` 'kept' or 'lost' for a reviewed film, `moved` the codes that cost it the mark, `recordWarning`
+//   the bare reason the annotation file was not updated, `warning` the stored-image failure as before;
+// - `{ skipped: true, unsaved: true }`: the film holds unsaved edits (HW12);
+// - `{ skipped: true, reason }`: 'its annotation file is damaged' (HW19), 'its hand levels fall outside the new image'
+//   (HW25) or 'wait for the import to finish' (P19);
+// - and today's `{ ok: false, reason }` and `{ skipped: true, cancelled: true }`.
 export async function segmentStudy(studyId, { batch = false } = {}) {
   // A relocate picker is already open for a run that has not started; a second click must not
   // raise a second native dialog. It is not a run, so it never claims one (interactive only: a
@@ -336,58 +361,125 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     if (batch) markProcessingFailure(studyId, addedAt, 'file not found');
     return { ok: false, reason: 'file not found' };
   }
-  // The picker is modeless and `locating` is this module's own, so a batch can have started while
-  // it was open (batch spec 8.3). Running now would set `running` over the batch's id and put a
-  // second /predict in flight. The record and the payload map already carry the relocated film;
-  // the run itself waits for the user. ABOVE the revision check on purpose: the batch's own first
-  // run has already moved runRevision, so the check below would refuse silently and the toast that
-  // says why would never show. Only a batch can have started: `running` is set nowhere but here.
-  if (!batch && getState().batch) {
-    showToast(WAIT_FOR_BATCH);
-    return { ok: false, reason: 'a batch is running' };
-  }
-  if (revision !== runRevision) return { ok: false, reason: 'superseded' };
-  // After a relocation the record carries the NEW name; the `study` binding above is stale.
-  // The filename matters: its extension drives the backend's decoder, so relocating a .jpg
-  // to a .png has to send the new name with the new bytes.
-  const current = getState().studies.find((s) => s.id === studyId);
-  // Deleted while the bytes were being read or the relocate picker was open: nothing runs
-  // for a record that is gone. The read above (filmBytes/relocateFilm) may have re-parked
-  // the bytes under this id AFTER releaseStudy cleared them, so drop them again -- the next
-  // film can reuse the id. runRevision is deliberately not bumped anywhere on delete.
-  // `addedAt` as well as existence, because that reuse may already have happened: a record
-  // with this id can be a DIFFERENT study, and running this study's bytes and measurements
-  // onto it would silently replace the film the user just added.
-  if (!current || current.addedAt !== addedAt) {
-    filePayloads.delete(studyId);
-    return { ok: false, reason: 'The study is no longer in the library.' };
-  }
+  // (Plan 2026-12-12 Task 6) The checks a run makes before it starts, against the store as it is now. They run here, once
+  // the film's bytes are in hand, and again after the annotation-file reads below: a batch, an import, a newer run, a
+  // removed record, a deletion or a changed view can each arrive across an await, and a region or view changed by hand
+  // bumps only runsByStudy, never runRevision, so only the re-read catches it. Each refusal is the outcome, in the forms
+  // below; `{ study, view }` when the run may go on.
+  const preflight = () => {
+    // The picker is modeless and `locating` is this module's own, so a batch can have started while
+    // it was open (batch spec 8.3). Running now would set `running` over the batch's id and put a
+    // second /predict in flight. The record and the payload map already carry the relocated film;
+    // the run itself waits for the user. ABOVE the revision check on purpose: the batch's own first
+    // run has already moved runRevision, so the check below would refuse silently and the toast that
+    // says why would never show. Only a batch can have started: `running` is set nowhere but here.
+    if (!batch && getState().batch) {
+      showToast(WAIT_FOR_BATCH);
+      return { refused: { ok: false, reason: 'a batch is running' } };
+    }
+    // (Plan 2026-12-12 Task 6, P19) A bundle import may rewrite this film's levels, its stored result and its annotation
+    // file: no run starts while one is in progress. Not a failure, so no failure mark.
+    if (getState().flagsBusy === 'import') {
+      if (!batch) showToast(REVIEW_IMPORTING);
+      return { refused: { skipped: true, reason: 'wait for the import to finish' } };
+    }
+    if (revision !== runRevision) return { refused: { ok: false, reason: 'superseded' } };
+    // After a relocation the record carries the NEW name; the `study` binding above is stale.
+    // The filename matters: its extension drives the backend's decoder, so relocating a .jpg
+    // to a .png has to send the new name with the new bytes.
+    const current = getState().studies.find((s) => s.id === studyId);
+    // Deleted while the bytes were being read or the relocate picker was open: nothing runs
+    // for a record that is gone. The read above (filmBytes/relocateFilm) may have re-parked
+    // the bytes under this id AFTER releaseStudy cleared them, so drop them again -- the next
+    // film can reuse the id. runRevision is deliberately not bumped anywhere on delete.
+    // `addedAt` as well as existence, because that reuse may already have happened: a record
+    // with this id can be a DIFFERENT study, and running this study's bytes and measurements
+    // onto it would silently replace the film the user just added.
+    if (!current || current.addedAt !== addedAt) {
+      filePayloads.delete(studyId);
+      return { refused: { ok: false, reason: 'The study is no longer in the library.' } };
+    }
 
-  // A bulk delete is clearing the library: it is about to remove records under these very ids,
-  // so nothing new starts. Like every other refusal here this is an OUTCOME, never a bare
-  // return -- a batch turn that got nothing back would resolve undefined and the driver would
-  // read `ok` off it. Only the interactive path toasts.
-  if (getState().deletingStudies) {
-    const reason = 'Wait for study deletion to finish.';
-    if (!batch) showToast(reason);
-    return { ok: false, reason };
+    // A bulk delete is clearing the library: it is about to remove records under these very ids,
+    // so nothing new starts. Like every other refusal here this is an OUTCOME, never a bare
+    // return -- a batch turn that got nothing back would resolve undefined and the driver would
+    // read `ok` off it. Only the interactive path toasts.
+    if (getState().deletingStudies) {
+      const reason = 'Wait for study deletion to finish.';
+      if (!batch) showToast(reason);
+      return { refused: { ok: false, reason } };
+    }
+    // The id, not a boolean: with a Studies list the user can open study B while A's /predict
+    // is in flight, and the viewer and the list have to be able to ask WHICH study is running.
+    // Every existing truthiness check still reads "a run is in flight" (one run at a time).
+    // Metadata can change while file reading or relocation awaits.
+    const view = inferenceView(current.view);
+    if (!view) {
+      const reason = unsupportedViewReason(current.view);
+      markProcessingFailure(studyId, addedAt, reason);
+      if (!batch) showToast(reason);
+      return { refused: { ok: false, reason } };
+    }
+    if (regionRunReason(current)) {
+      const reason = regionRunReason(current);
+      markProcessingFailure(studyId, addedAt, reason);
+      if (!batch) showToast(reason);
+      return { refused: { ok: false, reason } };
+    }
+    return { study: current, view };
+  };
+  const ready = preflight();
+  if (ready.refused) return ready.refused;
+  let { study: current, view } = ready;
+
+  // (Plan 2026-12-12 Task 6; design §4.5 step 1, HW19) The film's annotation file, the home of its hand work (HW7),
+  // read once no other annotation-file write is in flight. A missing file is no hand work; a damaged one (the read
+  // refused, not parsed, or not a record this app reads) stops the run with no failure mark: the model must never run
+  // over hand work nobody can see. Every read here is caught: these awaits sit outside the try below.
+  const labelFile = current.labelFile ?? null;
+  let record = null;
+  let awaited = false;
+  if (labelFile) {
+    awaited = true;
+    let read;
+    try {
+      await labelWritesIdle();
+      read = await readLabelRecord(labelFile);
+    } catch {
+      read = { status: 'damaged' };
+    }
+    if (read?.status === 'ok' && recordProblem(read.record) === null) record = read.record;
+    else if (read?.status !== 'missing') {
+      if (!batch) showToast('Could not re-run: its annotation file is damaged.');
+      return { skipped: true, reason: 'its annotation file is damaged' };
+    }
   }
-  // The id, not a boolean: with a Studies list the user can open study B while A's /predict
-  // is in flight, and the viewer and the list have to be able to ask WHICH study is running.
-  // Every existing truthiness check still reads "a run is in flight" (one run at a time).
-  // Metadata can change while file reading or relocation awaits.
-  const view = inferenceView(current.view);
-  if (!view) {
-    const reason = unsupportedViewReason(current.view);
-    markProcessingFailure(studyId, addedAt, reason);
-    if (!batch) showToast(reason);
-    return { ok: false, reason };
+  // (HW12, §4.6; P23) The old model result, read before this run overwrites it (design §10 trap 10): the unsaved test
+  // compares the study against it, and a head hidden by hand finds the circle it hid in it (withHeadOrigins). The
+  // prediction snapshot, else the stored result's geometry; null when neither can be read.
+  const recordHand = record ? handLevels(record) : {};
+  let oldModel = null;
+  if (current.qc?.manual_edits?.landmarks || ['FH1', 'FH2'].some((code) => recordHand[code]?.visible === false)) {
+    oldModel = getPrediction(studyId)?.geometry ?? null;
+    if (!oldModel) {
+      awaited = true;
+      try {
+        oldModel = (await predictionFacts(studyId))?.geometry ?? null;
+      } catch {
+        oldModel = null;
+      }
+    }
   }
-  if (regionRunReason(current)) {
-    const reason = regionRunReason(current);
-    markProcessingFailure(studyId, addedAt, reason);
-    if (!batch) showToast(reason);
-    return { ok: false, reason };
+  if (awaited) {
+    const again = preflight();
+    if (again.refused) return again.refused;
+    ({ study: current, view } = again);
+  }
+  // (§4.5 step 2, HW12; design §10 trap 8) Synchronously, before `running` is set: a film whose editor holds its levels,
+  // or with edits committed after its last save, is skipped by name rather than re-run under the person's work.
+  if (hasUnsavedEdits({ held: editorHoldsEdits(getState(), studyId), study: current, oldModel, record })) {
+    if (!batch) showToast('Save or discard this film\'s edits before re-running.');
+    return { skipped: true, unsaved: true };
   }
   const requestId = crypto.randomUUID();
   setState({ running: studyId, runStage: { requestId, mode: getState().performance.mode,
@@ -437,12 +529,87 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     response.prediction_id = requestId;
     response.calibration = preferReviewedCalibration(response.calibration, calibrationForStudy(stillHere));
 
+    // (Plan 2026-12-12 Task 6; design §4.5 step 4) The run's own awaits from here to the sidecar write each end in the
+    // checks above, in their forms: a newer run owns `running` (superseded); a record gone or re-added leaves this run
+    // owning `running` and `runStage`, so it clears them. Either way the decoded images are closed.
+    const lostAfterAwait = () => {
+      if (revision !== runRevision) {
+        disposeStudyImages(images);
+        return { ok: false, reason: 'superseded' };
+      }
+      const live = getState().studies.find((s) => s.id === studyId);
+      if (!live || live.addedAt !== addedAt) {
+        disposeStudyImages(images);
+        setState({ running: null, runStage: null });
+        return { ok: false, reason: 'The study is no longer in the library.' };
+      }
+      return null;
+    };
+    // The merge (design §4.1, §4.2). `carrier` is the study as it will be, carrying the new result: the region and
+    // projection read from it, never from the study's old result (design §10 trap 1). `shown` is the hand levels the
+    // film's region projects, hidden ones included.
+    const carrier = { ...stillHere, geometry: response.geometry, predictionId: requestId, qc: response.qc ?? null };
+    const region = studyRegion(carrier);
+    let hand = record ? withHeadOrigins(recordHand, record, oldModel) : {};
+    let shown = handShown({ hand, region, carrier });
+    // (HW25) Hand points are laid over the new image only when they belong to it. A refused film keeps its previous
+    // result untouched: nothing has been written yet.
+    if (shown.length > 0 && !frameFits({ hand, recorded: { width: record.image.width_px, height: record.image.height_px }, image: images })) {
+      disposeStudyImages(images);
+      setState({ running: null, runStage: null });
+      if (!batch) showToast('Could not re-run: its hand levels fall outside the new image.');
+      return { skipped: true, reason: 'its hand levels fall outside the new image' };
+    }
+    // With a file to rewrite the merge always runs, so the file describes the new model even when no hand level shows.
+    const merged = record ? mergeLevels({ base: response.geometry, region, hand, previous: stillHere.geometry }) : null;
+    // (HW16) No hand level in the region: the response's geometry, numbers and qc, with no measuring call.
+    let geometry = response.geometry;
+    let measurements = response.measurements;
+    let qc = response.qc ?? null;
+    if (shown.length > 0) {
+      // From here the merge's hand levels: a head's number can change across a run (P23); its position never does.
+      hand = merged.hand;
+      shown = handShown({ hand, region, carrier });
+      const projected = projectMerged({ levels: merged.levels, model: merged.model, region, carrier, base: response.geometry, hand });
+      // One direct measuring call (design §10 trap 6: never commitGeometry), with the calibration the film ends up with
+      // (response.calibration, set above). A rejection lands in the failure path below: the film reads Failed and keeps
+      // its old result, since nothing has been written yet.
+      let result;
+      try {
+        result = await measure(measureRequest(projected, response.calibration));
+      } catch (error) {
+        disposeStudyImages(images);
+        throw error;
+      }
+      const lost = lostAfterAwait();
+      if (lost) return lost;
+      geometry = measuredGeometry(projected.region, result);
+      measurements = result.measurements;
+      qc = { ...response.qc, ...(result.qc?.coverage ? { coverage: result.qc.coverage } : {}),
+        manual_edits: { landmarks: true, femoral: shown.includes('FH1') || shown.includes('FH2') } };
+    }
+    // The image facts the rewritten file records, from this run's own decoded images, before they are cached or closed
+    // (design §10 trap 9). Only when a file will be rewritten.
+    let facts = null;
+    if (record) {
+      try {
+        facts = await imageFacts(images);
+      } catch (error) {
+        disposeStudyImages(images);
+        throw error;
+      }
+      const lost = lostAfterAwait();
+      if (lost) return lost;
+    }
+
     // The sidecar first, then the record: a record that says "segmented" must point at a film
     // that exists. A failed sidecar write is reported and the run still completes — the study
     // opens to FILM UNAVAILABLE next time, and a re-run recreates it. Neither toast starts with
     // "Could not": tools/smoke/run-and-wait.js treats that prefix as a failed run. In a batch the
     // persistence notice was raised once at the start, and the sidecar failure is the outcome's
     // warning, one clause in the closing toast.
+    // (Plan 2026-12-12 Task 6) The sidecar is the raw response: the model's own result stays stored behind the hand
+    // levels, so the level editor's Revert gives the new model's position (HW6).
     if (persistenceDisabledReason()) {
       if (!batch) showToast('Studies are not being saved this session, so the segmentation images were not stored.');
     } else {
@@ -491,7 +658,21 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
       }
     }
 
-    recordPrediction(studyId, response);
+    // (Plan 2026-12-12 Task 6) The raw response is the snapshot (the editor's model); the merged geometry is what the
+    // study's measurements describe.
+    recordPrediction(studyId, response, geometry);
+
+    // (Plan 2026-12-12 Task 6; design §4.3, HW2, HW9, P5) The review mark stays only when the film was reviewed and no
+    // level the person did not edit moved more than 2 px from the film as last shown: the study read here, with no
+    // await before the commit below. A film that loses its mark carries the moved codes as its review_moved reason;
+    // otherwise qc is this run's, so a line an earlier run or import left is gone (HW11).
+    const live = getState().studies.find((s) => s.id === studyId);
+    const wasReviewed = isReviewed(live);
+    const handHeads = shown.filter((code) => code === 'FH1' || code === 'FH2').map((code) => hand[code].geometry).filter(Boolean);
+    const moved = wasReviewed ? reviewMoves({ before: live.geometry, after: geometry, beforeRegion: studyRegion(live),
+      afterRegion: region, exclude: shown, handHeads }) : [];
+    const keep = wasReviewed && moved.length === 0;
+    if (wasReviewed && !keep) qc = withReviewMoved(qc, 'rerun', moved);
 
     // The finished study's own edit mode ends -- its geometry was just replaced under the
     // handles -- but ONLY if it is the study on screen. `editing` and `selection` belong to
@@ -501,24 +682,72 @@ export async function segmentStudy(studyId, { batch = false } = {}) {
     // must not drop B out of edit mode. The error path below never touched either key.
     // (2026-10-10) The study's level editor goes with its edit mode, and forgetLevelEditor below drops a
     // stashed one: the levels it holds describe geometry this result has just replaced.
+    // (Plan 2026-12-12 Task 6) When the annotation file is rewritten next the run stays running, its card reading
+    // "Updating the annotation file", until the write ends.
+    const rewrite = Boolean(record);
     setState((state) => ({
-      running: null,
-      runStage: null,
+      ...(rewrite
+        ? { runStage: state.runStage ? { ...state.runStage, message: 'Updating the annotation file' } : state.runStage }
+        : { running: null, runStage: null }),
       editing: state.openId === studyId ? false : state.editing,
       selection: state.openId === studyId ? null : state.selection,
       levelEditor: state.levelEditor?.studyId === studyId ? null : state.levelEditor,
       studies: state.studies.map((s) => (s.id === studyId
-        ? { ...s, anteriorSide: response.geometry?.region === 'cervical' ? null : s.anteriorSide, predictionId: requestId, measurements: response.measurements, geometry: response.geometry, qc: response.qc ?? null,
+        ? { ...s, anteriorSide: response.geometry?.region === 'cervical' ? null : s.anteriorSide, predictionId: requestId, measurements, geometry, qc,
           calibration: preferReviewedCalibration(response.calibration, calibrationForStudy(s)), thumbnail,
-          // A re-run replaces every number a review was made over (studies-table spec 2026-09-10, section 8.4, site 1).
-          reviewedAt: null, processingError: null, processingErrorAt: null }
+          // A re-run replaces every number a review was made over (studies-table spec 2026-09-10, section 8.4, site 1),
+          // so the mark goes unless the review test above kept it (plan 2026-12-12 Task 6, HW2).
+          reviewedAt: keep ? s.reviewedAt : null, processingError: null, processingErrorAt: null }
         : s)),
     }));
     forgetLevelEditor(studyId);
     // (2026-10-11, gate feedback G3) The result's images carry no decoded original: the window goes with the old
     // film, and the next W/L press or right-button drag decodes again.
     forgetFilmWindow(studyId);
-    return warning ? { ok: true, warning } : { ok: true };
+
+    // (Plan 2026-12-12 Task 6; design §4.4, HW20, HW23) The annotation file rewritten to describe the merged film, under
+    // the write latch: only a file that exists (a re-run creates none), keeping its saved date and app version, with the
+    // new model's name and the run's own image facts. A file that changed during the run, or a write that fails, is left
+    // as it is and the outcome carries the bare reason; the merged result stands either way.
+    let recordWarning = null;
+    if (rewrite) {
+      const after = getState().studies.find((s) => s.id === studyId && s.addedAt === addedAt) ?? null;
+      let written;
+      try {
+        written = await replaceLabelRecord({
+          studyId, addedAt, file: labelFile, studyLabelFile: labelFile, expect: 'present', savedAt: record.saved_at ?? null,
+          record: mergedRecord({
+            levels: merged.levels, model: merged.model, region, comment: record.comment, study: after,
+            image: { file: after?.fileName ?? stillHere.fileName, ...facts },
+            modelInfo: { name: qc?.models?.vertebrae ?? 'none', version: qc?.model_versions?.vertebrae ?? 'unknown' },
+            appVersion: record.app_version ?? appVersion(), savedAt: record.saved_at ?? new Date().toISOString(),
+            mask: { pixels: facts.maskPixels, width: facts.width, height: facts.height, labels: facts.labels },
+          }),
+        });
+      } catch {
+        // The record could not be built: the result is committed, so this is the file's warning, never a failed run.
+        written = { status: 'failed', reason: 'its annotation file could not be written' };
+      }
+      if (written.status !== 'written') recordWarning = written.reason;
+      const now = getState();
+      if (now.running === studyId && (!now.runStage || now.runStage.requestId === requestId)) {
+        setState({ running: null, runStage: null });
+      }
+    }
+
+    const outcome = { ok: true };
+    if (shown.length > 0) outcome.kept = shown.length;
+    if (wasReviewed) outcome.review = keep ? 'kept' : 'lost';
+    if (wasReviewed && !keep) outcome.moved = moved;
+    if (recordWarning) outcome.recordWarning = recordWarning;
+    if (warning) outcome.warning = warning;
+    // (HW22, P12) The interactive run says what happened when hand levels were kept, the film was reviewed or its file
+    // was not updated; a first segmentation stays silent, as before.
+    if (!batch) {
+      const text = rerunToastText(outcome);
+      if (text) showToast(text);
+    }
+    return outcome;
   } catch (error) {
     if (revision === runRevision) {
       if (error.message === 'Processing cancelled.') {
@@ -757,27 +986,60 @@ export async function imageInfo(studyId, { storedOnly = false } = {}) {
   try {
     const study = getState().studies.find((s) => s.id === studyId);
     if (!study) throw new Error('The study is no longer in the library.');
-    const { width, height } = images;
-    const scratch = document.createElement('canvas');
-    scratch.width = width;
-    scratch.height = height;
-    const context = scratch.getContext('2d', { willReadFrequently: true });
-    context.drawImage(images.image, 0, 0);
-    const rgba = context.getImageData(0, 0, width, height).data;
-    const grey = new Uint8Array(width * height);
-    for (let i = 0, o = 0; i < grey.length; i += 1, o += 4) grey[i] = rgba[o];
-    // The mask is read before the digest's await, while the cached bitmap is certainly open.
-    let maskPixels = null;
-    if (images.mask) {
-      context.clearRect(0, 0, width, height);
-      context.drawImage(images.mask, 0, 0);
-      maskPixels = context.getImageData(0, 0, width, height).data;
-    }
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', grey));
-    const sha256 = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
-    return { file: study.fileName, sha256, width, height, maskPixels, labels: images.labels ?? null, sidecarGeometry };
+    const { sha256, width, height, maskPixels, labels } = await imageFacts(images);
+    return { file: study.fileName, sha256, width, height, maskPixels, labels, sidecarGeometry };
   } finally {
     disposeStudyImages(own);
+  }
+}
+
+/**
+ * (Plan 2026-12-12 Task 6) imageInfo's pixel and hash block, split out: the facts a label record keeps about a decoded
+ * image (`images` as loadStudyImages or imagesFromRaw give them), read with nothing cached, handed or closed. Every pixel
+ * and the mask are read synchronously before the digest's await, so a caller's bitmaps need stay open only until the
+ * call returns its promise. A re-run takes these from its own decoded images before they are cached or closed.
+ * @returns {Promise<{sha256: string, width: number, height: number, maskPixels: Uint8ClampedArray|null, labels: object|null}>}
+ */
+export async function imageFacts(images) {
+  const { width, height } = images;
+  const scratch = document.createElement('canvas');
+  scratch.width = width;
+  scratch.height = height;
+  const context = scratch.getContext('2d', { willReadFrequently: true });
+  context.drawImage(images.image, 0, 0);
+  const rgba = context.getImageData(0, 0, width, height).data;
+  const grey = new Uint8Array(width * height);
+  for (let i = 0, o = 0; i < grey.length; i += 1, o += 4) grey[i] = rgba[o];
+  // The mask is read before the digest's await, while the cached bitmap is certainly open.
+  let maskPixels = null;
+  if (images.mask) {
+    context.clearRect(0, 0, width, height);
+    context.drawImage(images.mask, 0, 0);
+    maskPixels = context.getImageData(0, 0, width, height).data;
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', grey));
+  const sha256 = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return { sha256, width, height, maskPixels, labels: images.labels ?? null };
+}
+
+/**
+ * (Plan 2026-12-12 Task 6, for Task 10's import) The image facts of the stored result on disk, with its geometry: the
+ * study's sidecar read with loadPrediction and decoded for this call alone, its facts taken (imageFacts), then every
+ * bitmap it decoded closed. The image cache is never read or written, no viewer is handed anything, and the sidecar is
+ * taken as it is on disk, never checked against the study's result (predictionMatchesStudy): the caller compares what
+ * it needs. Rejects when there is no sidecar.
+ * @param {string} studyId
+ * @returns {Promise<{sha256: string, width: number, height: number, maskPixels: Uint8ClampedArray|null,
+ *   labels: object|null, geometry: object|null}>}
+ */
+export async function storedImageFacts(studyId) {
+  const sidecar = await loadPrediction(studyId);
+  if (!sidecar) throw new Error(SAVED_FILM_MISSING);
+  const images = await loadStudyImages(sidecar);
+  try {
+    return { ...(await imageFacts(images)), geometry: sidecar.geometry ?? null };
+  } finally {
+    disposeStudyImages(images);
   }
 }
 
@@ -1076,6 +1338,7 @@ export function render(state) {
     // (2026-10-10, ruling R21) Not while editing: the change wipes the study's levels and drops the open editor
     // without the exit prompt. Both selects are disabled then (update() below); this covers a keyboard activation.
     // (2026-10-20, issue #68) Nor during this film's own turn; a run or batch on OTHER films no longer refuses it.
+    // (Plan 2026-12-12 Task 6, P19) Nor while a bundle import runs (regionLock).
     if (!open || regionLock(open, live).locked) return;
     // Invalidate any sidecar restoration already awaiting I/O as well as pending edits.
     runsByStudy.set(open.id, (runsByStudy.get(open.id) ?? 0) + 1);
@@ -1127,6 +1390,11 @@ export function render(state) {
   viewer.setMarksHandler((marks) => {
     const live = getState();
     const open = currentStudy(live);
+    // (Plan 2026-12-12 Task 6, P19) Refused during a bundle import, saying why, ahead of regionLock's silent refusal.
+    if (open && live.flagsBusy === 'import') {
+      showToast(REVIEW_IMPORTING);
+      return;
+    }
     if (!open || live.running || live.batch || locating || live.editing || regionLock(open, live).locked) return;
     const region = regionForMarks(requestedRegion(open), marks);
     changeRegion({ region, anteriorSide: region === requestedRegion(open) ? open.anteriorSide ?? null : null,
@@ -1143,6 +1411,11 @@ export function render(state) {
     // unsaved edits without the exit prompt, while edit mode hides the RUNNING card and its Cancel. The Re-run
     // tool is disabled while editing; this covers every other way onto this handler.
     if (live.running || live.batch || locating || live.editing) return;
+    // (Plan 2026-12-12 Task 6, P19) segmentStudy refuses during a bundle import too, with the same toast.
+    if (live.flagsBusy === 'import') {
+      showToast(REVIEW_IMPORTING);
+      return;
+    }
     segmentStudy(live.openId);
   });
 
@@ -1173,7 +1446,7 @@ export function render(state) {
     const open = currentStudy(live);
     if (!open) return;
     const pending = Boolean(live.measurementDrafts?.[open.id]);
-    if (reviewBlockedReason({ study: open, running: live.running, pending })) return;
+    if (reviewBlockedReason({ study: open, running: live.running, pending, importing: live.flagsBusy === 'import' })) return;
     const reviewedAt = isReviewed(open) ? null : new Date().toISOString();
     setState((state) => ({
       studies: state.studies.map((study) => (study.id === open.id ? { ...study, ...reviewPatch(study, reviewedAt) } : study)),
@@ -1391,7 +1664,8 @@ export function render(state) {
 
     // Mark reviewed (spec 8.3): enabled only when there is something to review and nothing is about
     // to change it. The text carries the date once marked; the note carries the reason otherwise.
-    const reason = reviewBlockedReason({ study: open, running: live.running, pending: pendingMeasurement });
+    const reason = reviewBlockedReason({ study: open, running: live.running, pending: pendingMeasurement,
+      importing: live.flagsBusy === 'import' });
     const reviewed = isReviewed(open);
     reviewButton.disabled = reason !== null;
     reviewButton.textContent = reviewed ? reviewedLabel(open.reviewedAt) : 'Mark reviewed';

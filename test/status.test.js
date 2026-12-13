@@ -6,7 +6,7 @@ import { reviewReasons, S1_CONFIDENCE_LIMIT } from '../renderer/data/status.js';
 import {
   isReviewed, displayStatus, reviewedLabel, reviewBlockedReason,
   REVIEW_DEMO, REVIEW_NOTHING, REVIEW_RUNNING, REVIEW_PENDING, REVIEW_FAILED,
-  REVIEW_MOVED, withReviewMoved, reviewMovedText, reviewPatch,
+  REVIEW_MOVED, withReviewMoved, reviewMovedText, reviewPatch, REVIEW_IMPORTING,
 } from '../renderer/data/status.js';
 import { measurementWarnings } from '../renderer/components/measurements.js';
 
@@ -216,6 +216,16 @@ test('reviewBlockedReason: demo, then running, then nothing to review, then pend
   assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, pending: true }), REVIEW_PENDING);
   assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, running: 'SP-1001' }), null);
   assert.equal(reviewBlockedReason({ study: null }), REVIEW_NOTHING);
+});
+
+// (Plan 2026-12-12 Task 6, P19) Mark reviewed waits out a bundle import, whatever else holds; a demo still says it is
+// never saved.
+test('reviewBlockedReason refuses during an import, after the demo check', () => {
+  assert.equal(REVIEW_IMPORTING, 'Wait for the import to finish.');
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, importing: true }), REVIEW_IMPORTING);
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', measurements: null }, importing: true }), REVIEW_IMPORTING);
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-0042', source: 'demo', ...CLEAN }, importing: true }), REVIEW_DEMO);
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, importing: false }), null);
 });
 
 // The two v1.0.6/v1.0.7 rules meet here. His manual-edit reason (renderer/data/status.js,

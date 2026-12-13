@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   planBatch, newBatch, advance, withStopping, isQueued, progressText, sidebarText, batchMessage,
-  createBatchDriver, STOPPING_TEXT, WAIT_FOR_RUN, WAIT_FOR_BATCH, UNSAVED_BATCH,
+  createBatchDriver, STOPPING_TEXT, WAIT_FOR_RUN, WAIT_FOR_BATCH, UNSAVED_BATCH, rerunToastText,
 } from '../renderer/data/batch.js';
 
 // A real, unsegmented film. `n` gives each a distinct addedAt, which is the record's identity.
@@ -351,4 +351,27 @@ test('a failure names the study by its display name', async () => {
   h.calls[0].resolve({ ok: false, reason: 'file not found' });
   await run;
   assert.deepEqual(h.toasts, ['Segmented 0 of 1 film. \u00B7 1 could not be segmented: Smith pre-op (file not found)']);
+});
+
+// ---------------------------------------------------------------------------
+// rerunToastText (plan 2026-12-12 Task 6; design HW22, ruling P12): what an interactive re-run says
+// ---------------------------------------------------------------------------
+
+test('rerunToastText', () => {
+  assert.equal(rerunToastText({ kept: 2, review: 'kept' }), 'Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.');
+  assert.equal(rerunToastText({ kept: 1, review: 'lost', moved: ['L3'] }), 'Re-ran segmentation. Your 1 hand-edited level was kept; L3 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0, review: 'lost', moved: ['L3', 'L4'] }), 'Re-ran segmentation. L3, L4 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0, review: 'lost', moved: ['FH1'] }), 'Re-ran segmentation. Head 1 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0 }), null);
+  assert.equal(rerunToastText({ kept: 1, recordWarning: 'it changed during the run' }),
+    'Re-ran segmentation. Your 1 hand-edited level was kept. The annotation file was not updated: it changed during the run.');
+  assert.equal(rerunToastText({ recordWarning: 'it changed during the run' }),
+    'Re-ran segmentation. The annotation file was not updated: it changed during the run.');
+  // The cases between the pins: a kept mark with no hand level, a plain run (the outcome segmentStudy gives a film with
+  // no file and no mark), and a lost mark with a warning. It never starts with `Could not`.
+  assert.equal(rerunToastText({ kept: 0, review: 'kept' }), 'Re-ran segmentation. The film stays reviewed.');
+  assert.equal(rerunToastText({ ok: true }), null);
+  assert.equal(rerunToastText({ kept: 3, review: 'lost', moved: ['L1', 'FH2'], recordWarning: 'its annotation file could not be written' }),
+    'Re-ran segmentation. Your 3 hand-edited levels were kept; L1, Head 2 moved, so the film is back in To Review. '
+    + 'The annotation file was not updated: its annotation file could not be written.');
 });

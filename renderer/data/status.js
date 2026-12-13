@@ -194,15 +194,21 @@ export const REVIEW_NOTHING = 'Nothing to review yet';
 export const REVIEW_RUNNING = 'Wait for the segmentation to finish';
 export const REVIEW_PENDING = 'Wait for measurements to finish updating';
 export const REVIEW_FAILED = 'Rerun segmentation after the failed attempt';
+// (Plan 2026-12-12 Task 6, P19) flagsRefusal's sentence (renderer/study-flags.js): the Analysis screen's actions and
+// the Calibration screen's study update all wait out a bundle import with it.
+export const REVIEW_IMPORTING = 'Wait for the import to finish.';
 
 // Why the Mark reviewed button is disabled, or null when it is enabled (spec 8.3). In the order the
 // screen would otherwise contradict itself: a demo is never saved whatever else is true; a study
 // whose run is in flight has no numbers to review yet even when old ones are still on the record;
 // no measurements means nothing to review; a pending correction means the numbers are about to
 // change. `running` is state.running; `pending` is whether a measurement draft exists for it.
-export function reviewBlockedReason({ study, running = null, pending = false }) {
+// (Plan 2026-12-12 Task 6, P19) `importing` is whether a bundle import is running (`flagsBusy === 'import'`): the
+// import may rewrite this film's levels and mark, so nothing else marks it meanwhile.
+export function reviewBlockedReason({ study, running = null, pending = false, importing = false }) {
   if (!study) return REVIEW_NOTHING;
   if (study.source === 'demo') return REVIEW_DEMO;
+  if (importing) return REVIEW_IMPORTING;
   if (running !== null && running === study.id) return REVIEW_RUNNING;
   if (study.processingError) return REVIEW_FAILED;
   if (study.measurements == null) return REVIEW_NOTHING;
