@@ -8,8 +8,7 @@ plan. Nothing is built.
 ## 1. Why
 
 On 2026-12-12 the owner updated the model and re-segmented 2300 films in a fresh library. About 340 of those films
-carry hand work: levels moved, placed or hidden by hand. That work is in a bundle exported on 2026-12-04
-(`478 annotated or flagged for delete_CJW_12-4-26.zip` on G:).
+carry hand work: levels moved, placed or hidden by hand. That work is in the 2026-12-04 bundle (478 films).
 
 Today's import would replace each matched film whole. A read-only dry run of the released planner gave 384 to update,
 94 to flag and 0 to skip. On those films:
@@ -253,7 +252,7 @@ Re-run moved L3, L4 since the review — check them
 **Import prompt**, for a bundle with matched films:
 
 ```
-Import from 478 annotated…: 384 to merge (0 conflicts) · 94 flags only
+Import from <folder>: 384 to merge (0 conflicts) · 94 flags only
   [x] My hand-edited levels      [x] Review marks      [x] Comments      [x] Flags
   [ ] Model results from the bundle (replace this library's)
   Same level edited on both sides:  (•) keep newer  ( ) keep mine  ( ) keep the bundle's

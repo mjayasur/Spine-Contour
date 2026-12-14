@@ -15,14 +15,15 @@
   that moved (`Re-run moved L3, L4 since the review — check them`, or after an import `L3, L4 differ from the reviewed
   film — check them`) until Mark reviewed or the next run clears it. The Analysis screen's Re-run says what happened:
   `Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.`
-- **A run never goes over hand work it cannot see.** A film with unsaved edits (its Re-run button is disabled, titled
-  `Save or discard this film's edits before re-running`), a film whose annotation file is damaged, and a film whose
-  hand levels fall outside the new image are skipped and named, each keeping its previous result.
+- **A run never goes over hand work it cannot see.** A film with unsaved edits (Re-run refuses it with `Save or discard
+  this film's edits before re-running.`, and its button is disabled with that title while the film's editor holds
+  unsaved changes), a film whose annotation file is damaged, and a film whose hand levels fall outside the new image
+  are skipped and named, each keeping its previous result.
 - **Re-segment N selected** on the Find tab, beside Segment, re-runs every ticked film, the segmented ones included. It
-  counts the ticked films' hand-edited levels and asks first in the bar (`Re-segment 40 films with the current models?
-  Your hand-edited levels on 15 films are kept. …`, with a clause for the films that will be skipped); changing the
-  ticks withdraws the prompt. It runs as a batch with Stop and ends with how many kept their review mark, how many went
-  back to To Review and which films were skipped, each with its reason.
+  counts the ticked films with hand-edited levels and asks first in the bar (`Re-segment 40 films with the current
+  models? Your hand-edited levels on 15 films are kept. …`, with a clause for the films that will be skipped);
+  changing the ticks withdraws the prompt. It runs as a batch with Stop and ends with how many kept their review mark,
+  how many went back to To Review and which films were skipped, each with its reason.
 - **An import merges a film the library already holds, level by level,** instead of replacing it whole when the
   bundle's annotation is newer. Hand work from both sides is kept, and every other level takes one model result: this
   library's, or the bundle's when the bundle's film shows one and either **Model results from the bundle** is ticked or
@@ -31,10 +32,10 @@
   (unticked), and a choice for a level edited on both sides: keep the newer, keep this library's or keep the bundle's.
   Each review mark is tested against what its own reviewer saw, and the film stays Reviewed if either survives. A
   comment comes in when the film has none here, else the newer one wins; flags merge as before. Each merged film's
-  annotation file is rebuilt to describe it. Films not merged are named with their reason (being edited, annotation
-  file damaged, hand levels outside the image, its saved segmentation missing or unreadable, malformed, already in the
-  library), and so is every film that took none of the bundle's levels. Importing the same bundle again finds nothing
-  to merge.
+  annotation file is rebuilt to describe it. Skipped films are named with their reason (being edited, annotation file
+  damaged, hand levels outside the image, its saved segmentation missing or unreadable, malformed, already in the
+  library), and so is every film that took none of the bundle's levels and every film that failed during the import
+  itself (`not merged`). Importing the same bundle again finds nothing to merge.
 - **While an import runs** the bar reads `Merging N of M…`, then `Writing N of M…`. Closing the window or File > Exit
   is refused with `Wait for the import to finish.`, and Re-run, Edit, Save edits, Mark reviewed, the Region and
   Orientation selects, Segment, Re-segment and remembering a scale on the Calibration screen wait for it.

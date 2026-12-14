@@ -1935,8 +1935,8 @@ test('importPromptText reads as ruling P8 writes it', () => {
 });
 
 test('importPromptText: merges with their conflicts, then flags only, adds and skips, and the keep-the-folder sentence', () => {
-  assert.equal(importPromptText({ add: [], merge: Array(384), flag: Array(94), skip: [], conflicts: 0 }, 'G:/x/478 annotated'),
-    'Import from 478 annotated: 384 to merge · 94 flags only.');
+  assert.equal(importPromptText({ add: [], merge: Array(384), flag: Array(94), skip: [], conflicts: 0 }, 'C:/x/my bundle'),
+    'Import from my bundle: 384 to merge · 94 flags only.');
   assert.equal(importPromptText({ add: Array(2), merge: Array(1), flag: [], skip: Array(3), conflicts: 2 }, 'b'),
     'Import from b: 1 to merge (2 conflicts) · 2 to add · 3 to skip. The films stay in this folder, so keep it where it is.');
 });

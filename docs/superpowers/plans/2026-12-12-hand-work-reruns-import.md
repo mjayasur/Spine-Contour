@@ -1688,8 +1688,8 @@ test('a local base with no hand heads keeps its own head numbering', () => {
 });
 test('a film the bundle changes only by flags is flags only', () => {});
 test('importPromptText', () => {
-  assert.equal(importPromptText({ add: [], merge: Array(384), flag: Array(94), skip: [], conflicts: 0 }, 'G:/x/478 annotated'),
-    'Import from 478 annotated: 384 to merge · 94 flags only.');
+  assert.equal(importPromptText({ add: [], merge: Array(384), flag: Array(94), skip: [], conflicts: 0 }, 'C:/x/my bundle'),
+    'Import from my bundle: 384 to merge · 94 flags only.');
   assert.equal(importPromptText({ add: Array(2), merge: Array(1), flag: [], skip: Array(3), conflicts: 2 }, 'b'),
     'Import from b: 1 to merge (2 conflicts) · 2 to add · 3 to skip. The films stay in this folder, so keep it where it is.');
 });
@@ -2045,7 +2045,7 @@ Not code. Prepare it, then hand it to the owner. Nothing is pushed.
 - [x] **Step 1: Make a copy of the owner's library for testing.**
   1. Measure `%APPDATA%\spine-contour` first and tell the owner the size.
   2. Copy it into a scratch profile folder outside the worktree.
-  3. Unzip `478 annotated or flagged for delete_CJW_12-4-26.zip` from G: into its own new, empty folder.
+  3. Unzip the 2026-12-04 bundle (478 films) into its own new, empty folder.
 - [x] **Step 2: Dry-run the new planner on the copy (P24).** Read-only, in the way of the earlier dry run
   (`library-check/dry-run-import.mjs` in the session scratchpad: it takes `<renderer src> <userData> <bundle dir>`):
   import the worktree's `renderer/data/bundle.js` and build `planImport`'s inputs exactly as Task 10's
@@ -2205,8 +2205,8 @@ above.
   (44 in the bundle). Bundle 478 entries, 384 records, 367 with hand levels (347 moved or placed, 20 hides only), 0
   model-sourced hides (FW-2 changes nothing here). Plan: 384 to merge (base local 366, none 13, bundle 5), 94 flags
   only, 0 add, 0 skip, 0 conflicts, 0 `bundleLevelsRefused`, 0 unsaved; `markLost` 186 (169 with hand levels, 17
-  without), 194 kept, 4 never reviewed. Prompt: `Import from 478 annotated or flagged for delete_CJW_12-4-26: 384 to
-  merge · 94 flags only.` These replace §9's 384 / 94 / 45 / 18.
+  without), 194 kept, 4 never reviewed. Prompt: `Import from <folder>: 384 to merge · 94 flags only.` These replace
+  §9's 384 / 94 / 45 / 18.
 - **2026-12-13, rehearsal before the gate.** On a second copy, the real import through the UI and a same-model
   Re-segment of 30 merged films, checked by four independent read-only verifiers (counts only, no screenshots). Toast
   `Imported 0 studies, merged 384, flagged 94, skipped 0 · 186 back in To Review`. Every one of the 3656 hand levels is
