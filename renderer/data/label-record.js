@@ -302,3 +302,25 @@ export function recordLevels(record) {
   }
   return levels;
 }
+
+// A record circle as `{ center, radius }`, copied: a numeric centre and a radius above 0, else null.
+const discOf = value => (isPlainRecord(value) && isPoint(value.center) && Number.isFinite(value.radius) && value.radius > 0
+  ? { center: copyPoint(value.center), radius: value.radius } : null);
+
+/**
+ * (Plan 2026-12-12 Task 2, ruling P23) Each femoral head of a record, read from `femoral_heads` by its `id` (FH1 = 1):
+ * `{ state, circle, modelCircle }`, where `circle` is the head's own `{ center, radius }` and `modelCircle` its
+ * `model_circle`, each null unless it has a numeric centre and a radius above 0. A head the record does not hold (or
+ * a record with no `femoral_heads` list) is null. What the record says about where a head came from: `headsInStep`
+ * (levels.js) and the merge's matching (hand-merge.js) read it. Never throws; nothing shares a point with the record.
+ * @returns {{FH1: {state: string|null, circle: object|null, modelCircle: object|null}|null, FH2: object|null}}
+ */
+export function recordHeadModels(record) {
+  const heads = Array.isArray(record?.femoral_heads) ? record.femoral_heads : [];
+  return Object.fromEntries(HEADS.map((code, index) => {
+    const raw = heads.find(head => head?.id === index + 1);
+    return [code, isPlainRecord(raw)
+      ? { state: typeof raw.state === 'string' ? raw.state : null, circle: discOf(raw), modelCircle: discOf(raw.model_circle) }
+      : null];
+  }));
+}

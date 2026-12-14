@@ -981,6 +981,32 @@
   flex: 1 1 260px;
 }
 
+/* (Plan 2026-12-12 Task 10; design section 3) The import prompt's option boxes and its choice for a level edited on
+   both sides, each a full-width row under the counts, then Import and Cancel at the end. The prompt's own span rule
+   above sizes its sentence, never the spans inside a box or the choice's line. */
+.studies-import-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  flex: 1 1 100%;
+}
+
+.studies-bulk-prompt .studies-import-options span {
+  flex: none;
+}
+
+.studies-import-options .model-choice-btn {
+  font-size: 10px;
+  padding: 4px 10px;
+}
+
+.studies-import-actions {
+  display: flex;
+  gap: 12px;
+  margin-left: auto;
+}
+
 /* The study's name, in the Find list and the Parameters grid alike (user decision 2026-09-12: one
    rule, so the two screens cannot drift). The same face, the same cap, and a break anywhere inside
    the name once it passes the cap -- a filename has no spaces to break at. Never an ellipsis: a

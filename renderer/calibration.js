@@ -1,5 +1,7 @@
 import { getState, setState } from './store.js';
 import { normalizeCalibration, calibrationPathKey } from './data/calibration.js';
+import { REVIEW_IMPORTING } from './data/status.js';
+import { showToast } from './components/toast.js';
 
 // Folder scans precede study creation. Keep compact results by full path until Load;
 // after that the ordinary study saver persists them. Backend hashes verify reused bytes.
@@ -30,7 +32,15 @@ export function calibrationForStudy(study) {
   return byPath.get(calibrationPathKey(study.filePath)) ?? normalizeCalibration(study.calibration);
 }
 
+// (Plan 2026-12-12 Task 6, P19) While a bundle import runs (`flagsBusy === 'import'`) nothing changes -- neither the scale
+// remembered by path nor any study -- and the toast says why: the import may place the bundle's reference over a scale
+// applied meanwhile, or drop a reviewed film whose annotation file it has already written. This covers the Calibration
+// screen's Apply reference and Clear scale and the folder calibration's Process folder.
 export function rememberCalibration(filePath, response) {
+  if (getState().flagsBusy === 'import') {
+    showToast(`${REVIEW_IMPORTING}.`);
+    return;
+  }
   const calibration = normalizeCalibration(response);
   if (!filePath || !calibration) return;
   const key = calibrationPathKey(filePath);

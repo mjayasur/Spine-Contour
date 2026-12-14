@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { predict, measure, loadStudies, readFile, pathForFile, storeLoadNotice, persistenceDisabledReason, chooseFolder, scanFolder, chooseCsv, readCsv, deletePrediction, loadLabelRecord, saveLabelRecord, deleteLabelRecord, exportBundle, readBundle, hashFilms, importBundle } from '../renderer/api.js';
+import { predict, measure, loadStudies, readFile, pathForFile, storeLoadNotice, persistenceDisabledReason, chooseFolder, scanFolder, chooseCsv, readCsv, deletePrediction, loadLabelRecord, saveLabelRecord, deleteLabelRecord, readLabelRecord, predictionFacts, backupPredictions, settlePredictionBackups, exportBundle, readBundle, hashFilms, importBundle } from '../renderer/api.js';
 
 const GENERIC_FALLBACK_MESSAGE = 'The application encountered an unexpected error.';
 const BRIDGE_UNAVAILABLE_MESSAGE =
@@ -402,5 +402,47 @@ test('the four bundle channels forward their arguments to the bridge', async () 
   await withWindow({}, async () => {
     const thunks = [() => exportBundle(exportRequest), () => readBundle('C:/out/bundle'), () => hashFilms(filmPaths), () => importBundle(importRequest)];
     for (const call of thunks) await assert.rejects(call, { message: BRIDGE_UNAVAILABLE_MESSAGE });
+  });
+});
+
+test('the stored-result and annotation-read wrappers pass through to the bridge and strip the IPC prefix', async () => {
+  const calls = [];
+  await withWindow({
+    spineContour: {
+      readLabelRecord: async (name) => { calls.push(['read', name]); return { status: 'ok', record: {} }; },
+      predictionFacts: async (id) => { calls.push(['facts', id]); return { predictionId: 'p' }; },
+      backupPredictions: async (ids) => { calls.push(['backup', ids]); return { 'SP-1000': 'saved' }; },
+      settlePredictionBackups: async (request) => { calls.push(['settle', request]); return { 'SP-1000': 'restored' }; },
+    },
+  }, async () => {
+    assert.deepEqual(await readLabelRecord('a.label.json'), { status: 'ok', record: {} });
+    assert.deepEqual(await predictionFacts('SP-1000'), { predictionId: 'p' });
+    assert.deepEqual(await backupPredictions(['SP-1000']), { 'SP-1000': 'saved' });
+    assert.deepEqual(await settlePredictionBackups({ restore: ['SP-1000'], discard: [] }), { 'SP-1000': 'restored' });
+    assert.deepEqual(calls, [['read', 'a.label.json'], ['facts', 'SP-1000'], ['backup', ['SP-1000']],
+      ['settle', { restore: ['SP-1000'], discard: [] }]]);
+  });
+  await withWindow({
+    spineContour: {
+      backupPredictions: async () => { throw new Error("Error invoking remote method 'backup-predictions': Error: nope"); },
+    },
+  }, async () => {
+    await assert.rejects(backupPredictions(['SP-1000']), (err) => {
+      assert.equal(err.message, 'nope');
+      return true;
+    });
+  });
+});
+
+test('without the bridge, the stored-result and annotation-read wrappers reject with the bridge-unavailable message', async () => {
+  await withWindow({}, async () => {
+    const calls = [() => readLabelRecord('a.label.json'), () => predictionFacts('SP-1000'),
+      () => backupPredictions(['SP-1000']), () => settlePredictionBackups({ restore: [], discard: [] })];
+    for (const call of calls) {
+      await assert.rejects(call, (err) => {
+        assert.equal(err.message, BRIDGE_UNAVAILABLE_MESSAGE);
+        return true;
+      });
+    }
   });
 });

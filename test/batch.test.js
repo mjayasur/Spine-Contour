@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   planBatch, newBatch, advance, withStopping, isQueued, progressText, sidebarText, batchMessage,
-  createBatchDriver, STOPPING_TEXT, WAIT_FOR_RUN, WAIT_FOR_BATCH, UNSAVED_BATCH,
+  createBatchDriver, STOPPING_TEXT, WAIT_FOR_RUN, WAIT_FOR_BATCH, UNSAVED_BATCH, rerunToastText,
+  COUNTING_TEXT, planResegment, newResegmentBatch, resegmentMessage, resegmentPromptText,
 } from '../renderer/data/batch.js';
 
 // A real, unsegmented film. `n` gives each a distinct addedAt, which is the record's identity.
@@ -15,6 +16,9 @@ function film(id, overrides = {}) {
 }
 const segmented = (id, overrides = {}) => film(id, { measurements: { PI: 50, PT: 12, SS: 38, LL: { 'L1-S1': 49 } }, ...overrides });
 const demo = (id) => film(id, { source: 'demo', filePath: null, measurements: { PI: 50, PT: 12, SS: 38, LL: { 'L1-S1': 49 } } });
+const seg = (id) => segmented(id);
+const unseg = (id) => film(id);
+const ap = (id) => film(id, { view: 'AP' });
 
 // ---------------------------------------------------------------------------
 // planBatch (spec 7.3)
@@ -351,4 +355,204 @@ test('a failure names the study by its display name', async () => {
   h.calls[0].resolve({ ok: false, reason: 'file not found' });
   await run;
   assert.deepEqual(h.toasts, ['Segmented 0 of 1 film. \u00B7 1 could not be segmented: Smith pre-op (file not found)']);
+});
+
+// ---------------------------------------------------------------------------
+// rerunToastText (plan 2026-12-12 Task 6; design HW22, ruling P12): what an interactive re-run says
+// ---------------------------------------------------------------------------
+
+test('rerunToastText: the kept hand levels, the mark kept or lost with what moved, and why the annotation file was not updated', () => {
+  assert.equal(rerunToastText({ kept: 2, review: 'kept' }), 'Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.');
+  assert.equal(rerunToastText({ kept: 1, review: 'lost', moved: ['L3'] }), 'Re-ran segmentation. Your 1 hand-edited level was kept; L3 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0, review: 'lost', moved: ['L3', 'L4'] }), 'Re-ran segmentation. L3, L4 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0, review: 'lost', moved: ['FH1'] }), 'Re-ran segmentation. Head 1 moved, so the film is back in To Review.');
+  assert.equal(rerunToastText({ kept: 0 }), null);
+  assert.equal(rerunToastText({ kept: 1, recordWarning: 'it changed during the run' }),
+    'Re-ran segmentation. Your 1 hand-edited level was kept. The annotation file was not updated: it changed during the run.');
+  assert.equal(rerunToastText({ recordWarning: 'it changed during the run' }),
+    'Re-ran segmentation. The annotation file was not updated: it changed during the run.');
+  // The cases between the pins: a kept mark with no hand level, a plain run (the outcome segmentStudy gives a film with
+  // no file and no mark), and a lost mark with a warning. It never starts with `Could not`.
+  assert.equal(rerunToastText({ kept: 0, review: 'kept' }), 'Re-ran segmentation. The film stays reviewed.');
+  assert.equal(rerunToastText({ ok: true }), null);
+  assert.equal(rerunToastText({ kept: 3, review: 'lost', moved: ['L1', 'FH2'], recordWarning: 'its annotation file could not be written' }),
+    'Re-ran segmentation. Your 3 hand-edited levels were kept; L1, Head 2 moved, so the film is back in To Review. '
+    + 'The annotation file could not be written.');
+  // (Final review M6-5) A reason about the file itself is said once, not after "The annotation file was not updated".
+  assert.equal(rerunToastText({ kept: 1, recordWarning: 'its annotation file could not be written' }),
+    'Re-ran segmentation. Your 1 hand-edited level was kept. The annotation file could not be written.');
+});
+
+// ---------------------------------------------------------------------------
+// Re-segment (plan 2026-12-12 Task 7; design §3, §4.7, HW4, HW12, HW21; ruling P6): the planner, the batch mode, the
+// run outcomes folded into a batch, and the texts
+// ---------------------------------------------------------------------------
+
+test('planResegment offers every ticked visible real film, segmented ones included', () => {
+  const visible = [seg('SP-1'), unseg('SP-2'), demo('SP-3'), ap('SP-4')];
+  assert.deepEqual(planResegment({ visible, selected: ['SP-1', 'SP-2', 'SP-3', 'SP-4'], running: null }),
+    { ids: ['SP-1', 'SP-2'], label: 'Re-segment 2 selected', title: '1 unsupported view excluded — choose a lateral view', enabled: true });
+});
+
+test('planResegment with nothing ticked is disabled and says to tick', () => {
+  assert.deepEqual(planResegment({ visible: [seg('SP-1')], selected: [], running: null }),
+    { ids: [], label: 'Re-segment selected', title: 'Tick the studies to re-segment', enabled: false });
+});
+
+test('planResegment never falls back to the visible rows, waits for a run, and counts only lateral views', () => {
+  const visible = [seg('SP-1'), unseg('SP-2'), film('SP-5', { view: null })];
+  // A tick that is not visible, or on a demo row, is no tick: there is no all-visible fallback.
+  assert.deepEqual(planResegment({ visible: [...visible, demo('SP-0042')], selected: ['SP-9', 'SP-0042'], running: null }),
+    { ids: [], label: 'Re-segment selected', title: 'Tick the studies to re-segment', enabled: false });
+  assert.deepEqual(planResegment({ visible, selected: null, running: null }),
+    { ids: [], label: 'Re-segment selected', title: 'Tick the studies to re-segment', enabled: false });
+  // Ticked rows in table order, an unknown view included (the backend classifies it), no title.
+  assert.deepEqual(planResegment({ visible, selected: ['SP-5', 'SP-1', 'SP-2'], running: null }),
+    { ids: ['SP-1', 'SP-2', 'SP-5'], label: 'Re-segment 3 selected', title: null, enabled: true });
+  assert.deepEqual(planResegment({ visible, selected: ['SP-1'], running: 'SP-9' }),
+    { ids: ['SP-1'], label: 'Re-segment 1 selected', title: WAIT_FOR_RUN, enabled: false });
+  // Only unsupported views ticked: nothing to run, and the title says why.
+  assert.deepEqual(planResegment({ visible: [ap('SP-1'), film('SP-2', { view: 'oblique' }), seg('SP-3')], selected: ['SP-1', 'SP-2'], running: null }),
+    { ids: [], label: 'Re-segment 0 selected', title: '2 unsupported views excluded — choose a lateral view', enabled: false });
+  assert.equal(COUNTING_TEXT, 'Counting hand-edited films\u2026');
+});
+
+test('a re-segment batch is today\'s batch plus its mode', () => {
+  assert.deepEqual(newResegmentBatch(['SP-1']), { ids: ['SP-1'], done: 0, failed: [], warnings: [], skipped: 0, stopping: false, mode: 'resegment' });
+});
+
+test('advance folds the run core\'s new outcomes, each added to the batch only when it first occurs', () => {
+  const plain = advance(advance(advance(newBatch(['SP-1', 'SP-2', 'SP-3']), { ok: true, id: 'SP-1', name: 'a' }),
+    { skipped: true }), { ok: true, id: 'SP-3', name: 'c', kept: 2 });
+  assert.deepEqual(Object.keys(plain).sort(), ['done', 'failed', 'ids', 'skipped', 'stopping', 'warnings']);
+  let b = newBatch(['SP-1', 'SP-2', 'SP-3', 'SP-4', 'SP-5', 'SP-6']);
+  b = advance(b, { skipped: true, unsaved: true, id: 'SP-1', name: 'a' });
+  const afterUnsaved = b;
+  b = advance(b, { skipped: true, reason: 'its annotation file is damaged', id: 'SP-2', name: 'b' });
+  b = advance(b, { ok: true, id: 'SP-3', name: 'c', kept: 2, review: 'kept' });
+  b = advance(b, { ok: true, id: 'SP-4', name: 'd', review: 'lost', moved: ['L3'], recordWarning: 'it changed during the run' });
+  b = advance(b, { skipped: true, cancelled: true, id: 'SP-5', name: 'e' });
+  b = advance(b, { skipped: true, unsaved: true, id: 'SP-6', name: 'f' });
+  assert.equal(b.done, 6);
+  assert.equal(b.skipped, 4, 'unsaved and not-run turns are skips too');
+  assert.equal(b.cancelled, 1);
+  assert.deepEqual(b.unsaved, [{ id: 'SP-1', name: 'a' }, { id: 'SP-6', name: 'f' }]);
+  assert.deepEqual(b.notRun, [{ id: 'SP-2', name: 'b', reason: 'its annotation file is damaged' }]);
+  assert.deepEqual(b.recordWarnings, [{ id: 'SP-4', name: 'd', reason: 'it changed during the run' }]);
+  assert.equal(b.reviewKept, 1);
+  assert.equal(b.reviewLost, 1);
+  assert.equal('kept' in b, false, 'kept stays on the single-run outcome');
+  assert.deepEqual(afterUnsaved.unsaved, [{ id: 'SP-1', name: 'a' }], 'an earlier batch is never mutated');
+  assert.equal('notRun' in afterUnsaved, false);
+});
+
+test('batchMessage names unsaved and not-run films only when present', () => {
+  const damaged = advance(newBatch(['SP-1']), { skipped: true, reason: 'its annotation file is damaged', id: 'SP-1', name: 'a.dcm' });
+  assert.equal(batchMessage(damaged), 'Segmented 0 of 1 film. \u00B7 1 not run: a.dcm (its annotation file is damaged)');
+  // Every new clause, after today's; the deleted clause counts only the skips that are none of the named kinds.
+  let b = newBatch(['SP-1', 'SP-2', 'SP-3', 'SP-4', 'SP-5', 'SP-6', 'SP-7', 'SP-8']);
+  b = advance(b, { ok: true, id: 'SP-1', name: 'a.dcm', recordWarning: 'its annotation file could not be written' });
+  b = advance(b, { ok: false, id: 'SP-2', name: 'b.dcm', reason: 'file not found' });
+  b = advance(b, { skipped: true, unsaved: true, id: 'SP-3', name: 'c.dcm' });
+  b = advance(b, { skipped: true, unsaved: true, id: 'SP-4', name: 'd.dcm' });
+  b = advance(b, { skipped: true, reason: 'its hand levels fall outside the new image', id: 'SP-5', name: 'e.dcm' });
+  b = advance(b, { skipped: true, cancelled: true, id: 'SP-6', name: 'f.dcm' });
+  b = advance(b, { skipped: true });
+  b = advance(b, { ok: true, id: 'SP-8', name: 'h.dcm', review: 'kept', recordWarning: 'it changed during the run' });
+  assert.equal(batchMessage(b),
+    'Segmented 2 of 8 films.'
+    + ' \u00B7 1 could not be segmented: b.dcm (file not found)'
+    + ' \u00B7 1 cancelled'
+    + ' \u00B7 1 skipped (deleted, or segmented meanwhile)'
+    + ' \u00B7 2 skipped with unsaved edits: c.dcm, d.dcm'
+    + ' \u00B7 1 not run: e.dcm (its hand levels fall outside the new image)'
+    + ' \u00B7 2 annotation files not updated: a.dcm (its annotation file could not be written), h.dcm (it changed during the run)');
+  const one = advance(newBatch(['SP-1']), { ok: true, id: 'SP-1', name: 'a.dcm', recordWarning: 'it changed during the run' });
+  assert.equal(batchMessage(one), 'Segmented 1 of 1 film. \u00B7 1 annotation file not updated: a.dcm (it changed during the run)');
+});
+
+test('resegmentMessage: its opening, then each clause in order, only when nonzero', () => {
+  assert.equal(resegmentMessage(advance(newResegmentBatch(['SP-1']), { ok: true, id: 'SP-1', name: 'a' })), 'Re-segmented 1 of 1 film.');
+  let b = newResegmentBatch(['SP-1', 'SP-2', 'SP-3', 'SP-4', 'SP-5', 'SP-6', 'SP-7', 'SP-8', 'SP-9', 'SP-10']);
+  b = advance(b, { ok: true, id: 'SP-1', name: 'a', review: 'kept' });
+  b = advance(b, { ok: true, id: 'SP-2', name: 'b', review: 'kept', kept: 1, recordWarning: 'it changed during the run' });
+  b = advance(b, { ok: true, id: 'SP-3', name: 'c', review: 'lost', moved: ['L3'] });
+  b = advance(b, { skipped: true, unsaved: true, id: 'SP-4', name: 'd' });
+  b = advance(b, { skipped: true, reason: 'its annotation file is damaged', id: 'SP-5', name: 'e' });
+  b = advance(b, { ok: false, id: 'SP-6', name: 'f', reason: 'Segmentation failed with status 500.' });
+  b = advance(b, { ok: true, id: 'SP-7', name: 'g', warning: 'the segmentation images could not be stored: EACCES' });
+  b = advance(b, { skipped: true, cancelled: true, id: 'SP-8', name: 'h' });
+  b = advance(b, { skipped: true });
+  assert.equal(resegmentMessage(withStopping(b)),
+    'Re-segmented 4 of 10 films, then stopped.'
+    + ' \u00B7 2 kept their review mark'
+    + ' \u00B7 1 back in To Review'
+    + ' \u00B7 1 skipped with unsaved edits: d'
+    + ' \u00B7 1 not re-run: e (its annotation file is damaged)'
+    + ' \u00B7 1 could not be segmented: f (Segmentation failed with status 500.)'
+    + ' \u00B7 1 segmented without stored images: g (the segmentation images could not be stored: EACCES)'
+    + ' \u00B7 1 cancelled'
+    + ' \u00B7 1 skipped (deleted meanwhile)'
+    + ' \u00B7 1 annotation file not updated: b (it changed during the run)');
+  // The unsaved list names films only, five then an ellipsis.
+  let u = newResegmentBatch(['SP-1', 'SP-2', 'SP-3', 'SP-4', 'SP-5', 'SP-6']);
+  for (const n of [1, 2, 3, 4, 5, 6]) u = advance(u, { skipped: true, unsaved: true, id: `SP-${n}`, name: `S00${n}` });
+  assert.equal(resegmentMessage(u), 'Re-segmented 0 of 6 films. \u00B7 6 skipped with unsaved edits: S001, S002, S003, S004, S005, \u2026');
+});
+
+test('the re-segment driver runs already-segmented films and still skips a deleted one', async () => {
+  const h = harness({ studies: [seg('SP-1'), seg('SP-2'), seg('SP-3'), unseg('SP-4'), unseg('SP-5')] });
+  const run = h.driver.startBatch(['SP-1', 'SP-2', 'SP-3', 'SP-4', 'SP-5'], { mode: 'resegment' });
+  assert.deepEqual(h.state.batch, newResegmentBatch(['SP-1', 'SP-2', 'SP-3', 'SP-4', 'SP-5']), 'set before the first await');
+  await tick();
+  assert.equal(h.calls[0].id, 'SP-1', 'a segmented film runs');
+  // While SP-1 runs: SP-2 deleted; SP-3 deleted and its id reused by a new film; SP-4 segmented.
+  h.patch({ studies: [seg('SP-1'), segmented('SP-3', { addedAt: '2026-09-08T00:00:01.000Z' }), seg('SP-4'), unseg('SP-5')] });
+  h.calls[0].resolve({ ok: true });
+  await tick();
+  assert.equal(h.calls[1].id, 'SP-4', 'a film segmented meanwhile still runs');
+  h.calls[1].resolve({ ok: true });
+  await tick();
+  h.calls[2].resolve({ ok: true });
+  await run;
+  assert.deepEqual(h.calls.map((call) => call.id), ['SP-1', 'SP-4', 'SP-5']);
+  assert.equal(h.state.batch, null);
+  assert.deepEqual(h.toasts, ['Re-segmented 3 of 5 films. \u00B7 2 skipped (deleted meanwhile)']);
+});
+
+test('the re-segment driver folds unsaved turns and names them', async () => {
+  const h = harness({ studies: [seg('SP-1'), seg('SP-2'), seg('SP-3')] });
+  const run = h.driver.startBatch(['SP-1', 'SP-2', 'SP-3'], { mode: 'resegment' });
+  await tick();
+  h.calls[0].resolve({ ok: true, review: 'kept' });
+  await tick();
+  h.calls[1].resolve({ skipped: true, unsaved: true });
+  await tick();
+  assert.deepEqual(h.state.batch.unsaved, [{ id: 'SP-2', name: 'SP-2' }]);
+  h.calls[2].resolve({ ok: true, review: 'lost', moved: ['L3'] });
+  await run;
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(h.toasts, ['Re-segmented 2 of 3 films. \u00B7 1 kept its review mark \u00B7 1 back in To Review \u00B7 1 skipped with unsaved edits: SP-2']);
+});
+
+test('Stop ends a re-segment batch after the film in flight', async () => {
+  const h = harness({ studies: [seg('SP-1'), seg('SP-2'), seg('SP-3')] });
+  const run = h.driver.startBatch(['SP-1', 'SP-2', 'SP-3'], { mode: 'resegment' });
+  await tick();
+  h.driver.stopBatch();
+  assert.equal(h.state.batch.stopping, true);
+  h.calls[0].resolve({ ok: true });
+  await run;
+  assert.equal(h.calls.length, 1, 'nothing new starts');
+  assert.equal(h.state.batch, null);
+  assert.deepEqual(h.toasts, ['Re-segmented 1 of 3 films, then stopped.']);
+});
+
+test('resegmentPromptText: the count, the kept hand-edited films, the review rule, then the unsaved and damaged films skipped', () => {
+  assert.equal(resegmentPromptText({ total: 40, handFilms: 15, unsaved: 2, damaged: 0 }),
+    'Re-segment 40 films with the current models? Your hand-edited levels on 15 films are kept. Films stay reviewed unless the model moves a level you didn\'t edit. 2 films with unsaved edits will be skipped.');
+  assert.equal(resegmentPromptText({ total: 1, handFilms: 0, unsaved: 0, damaged: 1 }),
+    'Re-segment 1 film with the current models? Films stay reviewed unless the model moves a level you didn\'t edit. 1 film\'s annotation file is damaged and will be skipped.');
+  assert.equal(resegmentPromptText({ total: 3, handFilms: 1, unsaved: 1, damaged: 2 }),
+    'Re-segment 3 films with the current models? Your hand-edited levels on 1 film are kept. Films stay reviewed unless the model moves a level you didn\'t edit. 1 film with unsaved edits will be skipped. 2 films\' annotation files are damaged and will be skipped.');
 });

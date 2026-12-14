@@ -5,7 +5,7 @@ const fsPromises = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic } = require('./store-io.js');
+const { readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic, readJsonStatus, predictionFactsStatus, backupFile, settleBackup, settleLists } = require('./store-io.js');
 const { isStudyId, isLabelFileName, exportBundle, readBundle, hashFiles, placeImport } = require('./bundle-io.js');
 const { scanFolder } = require('./scan-folder.js');
 const { postForm, normalizePerformance, normalizeProcessors } = require('./backend-client.cjs');
@@ -224,12 +224,16 @@ ipcMain.handle('predict', async (event, request) => {
   }
 });
 
+// (Final review FW-3) Bounded like /processors and /decode, so a stalled backend cannot hold an import's measuring pass,
+// a re-run or the editor's measure queue for ever: each of those already turns a rejection into its own per-film
+// failure. A minute, so a slow machine is not cut off.
 ipcMain.handle('measure', async (_event, geometry) => {
   if (!backendBaseUrl) throw new Error('The bundled backend is not ready.');
   const response = await fetch(`${backendBaseUrl}/measure`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(geometry),
+    signal: AbortSignal.timeout(60000),
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
@@ -383,6 +387,52 @@ ipcMain.handle('load-label-record', (_event, name) => readJsonOrNull(labelPath(n
 ipcMain.handle('save-label-record', async (_event, name, record) => {
   if (!record || typeof record !== 'object') throw new Error('Nothing to save.');
   await writeJsonAtomic(labelPath(name), record);
+});
+
+// (hand-work-reruns) Missing versus damaged: `{ status: 'missing' | 'damaged' | 'ok', record? }`. Never rejects; a name
+// labelPath refuses is damaged.
+ipcMain.handle('read-label-record', async (_event, name) => {
+  let file;
+  try { file = labelPath(name); } catch (_error) { return { status: 'damaged' }; }
+  const result = await readJsonStatus(file);
+  return result.status === 'ok' ? { status: 'ok', record: result.value } : { status: result.status };
+});
+
+// A stored result's id, image size and geometry, read without handing its images to the renderer. (Final review FW-5)
+// Missing versus damaged, as read-label-record: `{ status: 'missing' | 'damaged' | 'ok', facts? }`. A read refused (a
+// locked file), a sidecar that is not JSON or holds no stored result, and an id predictionPath refuses are damaged.
+// Never rejects.
+ipcMain.handle('prediction-facts', async (_event, id) => {
+  let file;
+  try { file = predictionPath(id); } catch (_error) { return { status: 'damaged' }; }
+  return predictionFactsStatus(await readJsonStatus(file));
+});
+
+// (P20) A film's own stored result copied aside before an import places the bundle's over it, then put back or dropped
+// once the import settles. The copy sits beside the sidecar, so nothing lists predictions/ and a backup left behind is
+// never read. Neither handler rejects; each id's outcome is in the answer.
+const backupPath = id => `${predictionPath(id)}.import-backup`;
+
+ipcMain.handle('backup-predictions', async (_event, ids) => {
+  const out = {};
+  for (const id of Array.isArray(ids) ? ids : []) {
+    try { out[id] = await backupFile(predictionPath(id), backupPath(id)); } catch (_error) { out[id] = 'failed'; }
+  }
+  return out;
+});
+
+// Each id is settled once: settleLists drops repeats and never discards an id it restores (final review M4-1).
+ipcMain.handle('settle-prediction-backups', async (_event, request) => {
+  const out = {};
+  const { restore, discard } = settleLists(request);
+  const settle = async (ids, op) => {
+    for (const id of ids) {
+      try { out[id] = await settleBackup(predictionPath(id), backupPath(id), op); } catch (_error) { out[id] = 'failed'; }
+    }
+  };
+  await settle(restore, 'restore');
+  await settle(discard, 'discard');
+  return out;
 });
 
 // Same terms as delete-prediction: a record that is already gone is the outcome the caller wanted
@@ -669,7 +719,10 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', () => {
+// (Plan 2026-12-12 Task 10) The backend stops on will-quit, which Electron emits only once every window has closed,
+// not on before-quit, which comes before the windows are asked: a bundle import in flight cancels the close through
+// its beforeunload listener, and the quit with it, and its measuring calls still need the backend.
+app.on('will-quit', () => {
   quitting = true;
   stopBackend();
 });

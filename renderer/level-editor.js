@@ -21,7 +21,7 @@
  * film with no record yet (writeReviewRecord). Both go through one write, writeRecord, so the two records never drift.
  */
 import { getState, setState, subscribe } from './store.js';
-import { loadLabelRecord, saveLabelRecord, deleteLabelRecord } from './api.js';
+import { loadLabelRecord, saveLabelRecord, deleteLabelRecord, readLabelRecord } from './api.js';
 import { showToast } from './components/toast.js';
 import {
   LEVEL_CODES, openEditor, toggleVisible, toggleGroup, toggleOpen, selectLevel, startPlacing, addPoint, undoPoint,
@@ -33,13 +33,13 @@ import { moveHandle } from './viewer/level-handles.js';
 import { projectGeometry, projectsLevel, regionFollowsLevels, projectionIsEmpty, staleStudyLevels } from './data/level-projection.js';
 import {
   toLabelRecord, recordLevels, recordComment, normalizeComment, labelFileName, appVersion, recordFlags, withRecordFlags,
-  isPlainRecord,
+  isPlainRecord, recordHeadModels,
 } from './data/label-record.js';
 import { cleanFlags, sameFlagList } from './data/flags.js';
 import { levelContours } from './data/contours.js';
 import { studyRegion, validAnteriorSide } from './data/cervical.js';
 import { isHandPlaced } from './data/predictions.js';
-import { isReviewed } from './data/status.js';
+import { isReviewed, REVIEW_IMPORTING } from './data/status.js';
 import { fileStem } from './data/labels.js';
 import { windowFor, forgetFilmWindow } from './film-window.js';
 
@@ -92,6 +92,15 @@ subscribe((state) => {
 /** True while a study's unsaved editor is held in the stash (for the smoke suite). */
 export function hasStashedEditor(studyId) {
   return stash.has(studyId);
+}
+
+/**
+ * (Hand work through re-runs and imports, HW12, plan 2026-12-12 Task 5) Whether an editor holds a film's levels: its
+ * editor is stashed with unsaved changes, or it is the open film in edit mode, saved or not. A re-run or an import
+ * skips such a film rather than replace levels the person is working on.
+ */
+export function editorHoldsEdits(state, studyId) {
+  return hasStashedEditor(studyId) || (Boolean(state.editing) && state.openId === studyId);
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +233,11 @@ export async function enterLevelEditor(studyId) {
   const state = getState();
   const study = studyOf(state, studyId);
   if (!study || state.openId !== studyId || state.levelEditor || state.running === studyId || entering === studyId) return;
+  // (Plan 2026-12-12 Task 6, P19) A bundle import may rewrite this film's levels and annotation file: edit mode waits.
+  if (state.flagsBusy === 'import') {
+    showToast(`${REVIEW_IMPORTING}.`);
+    return;
+  }
   let editor = stash.get(studyId) ?? null;
   if (editor) {
     stash.delete(studyId);
@@ -236,7 +250,10 @@ export async function enterLevelEditor(studyId) {
       try {
         const record = await loadLabelRecord(study.labelFile);
         // (spec §3.3) The record on disk is the source of the comment; the study's labelComment is only its display copy.
-        if (record) saved = { file: study.labelFile, levels: recordLevels(record), comment: recordComment(record) };
+        // (Plan 2026-12-12 Task 2, P23) `heads` lets openEditor re-key a record written against an older model run.
+        if (record) {
+          saved = { file: study.labelFile, levels: recordLevels(record), comment: recordComment(record), heads: recordHeadModels(record) };
+        }
       } catch (error) {
         // Opened as if there were no record; Save writes the same file name again.
         showToast(`Could not read the label record: ${error.message}`);
@@ -329,6 +346,8 @@ export function forgetLevelEditor(studyId) {
 // does a review write. Every waiter loops on `saving`: the first to resume after a release takes the latch at once, and
 // the others find it held again and wait on. A bulk flag update takes one turn per film and yields before each, so a
 // Save edits or Mark reviewed waiting when one film's turn ends goes before the next film, not after the whole batch.
+// (Hand work through re-runs and imports, plan 2026-12-12 Task 5) A fourth kind, 'rewrite' (replaceLabelRecord): a
+// re-run or an import writing a film's merged annotation file. It waits out any write, and Save edits waits it out.
 let saving = null;
 let writeEnded = Promise.resolve();
 
@@ -406,10 +425,11 @@ function withLabelFile(studies, studyId, addedAt, file, labelComment) {
  * the study, with the comment it carries (spec §3.5). Resolves after the toast. A demo study never writes one. The record
  * is built from the editor as it stands once the film has been read, and only those levels and that comment become the
  * baseline and the saved text, so a change or typing made while the file is being written stays unsaved. (D19) A
- * review write in flight ends first, so a save clicked meanwhile is not lost.
+ * review write, a flag update or a rewrite (replaceLabelRecord) in flight ends first, so a save clicked meanwhile is not
+ * lost; a second Save edits while one is writing is dropped.
  */
 export async function saveLevelEdits() {
-  while (saving === 'review' || saving === 'flags') await writeEnded;
+  while (saving === 'review' || saving === 'flags' || saving === 'rewrite') await writeEnded;
   const state = getState();
   const editor = currentEditor(state);
   if (!editor || saving) return;
@@ -417,6 +437,11 @@ export async function saveLevelEdits() {
   if (!study) return;
   if (study.source === 'demo') {
     showToast(DEMO_NOTE);
+    return;
+  }
+  // (Plan 2026-12-12 Task 6, P19) Nor is a file written while a bundle import runs: it may be writing this one.
+  if (state.flagsBusy === 'import') {
+    showToast(`${REVIEW_IMPORTING}.`);
     return;
   }
   if (!canSave(editor)) return;
@@ -619,6 +644,81 @@ export async function recordWritesSettled() {
     if (saving) await writeEnded;
     else if (syncsRunning > 0) await syncsIdle;
     else return;
+  }
+}
+
+/**
+ * (Hand work through re-runs and imports, plan 2026-12-12 Task 5) Resolves once the write latch is free: no Save edits,
+ * Mark reviewed, flag update turn or rewrite is writing. Unlike recordWritesSettled it does not wait for a bulk flag
+ * update to finish its films (the latch is free between them), and it never takes the latch. A re-run awaits it before
+ * it reads a film's annotation file. Never rejects.
+ * @returns {Promise<void>}
+ */
+export async function labelWritesIdle() {
+  while (saving) await writeEnded;
+}
+
+// (Task 5, P17) The one reason a refused rewrite gives: the error's own message can carry a path (main.js).
+const REWRITE_FAILED = 'its annotation file could not be written';
+
+// Whether a study in `state` names `file`, compared case-insensitively as the label folder does.
+function fileNamedByStudy(state, file) {
+  const name = file.toLowerCase();
+  return state.studies.some((item) => typeof item.labelFile === 'string' && item.labelFile.toLowerCase() === name);
+}
+
+/**
+ * (Hand work through re-runs and imports, design §4.4, plan 2026-12-12 Task 5, P17) Writes a re-run's or an import's
+ * rewritten annotation file, `record`, to `file` on the write latch (kind 'rewrite'), after any write in flight. The file
+ * is read again first (a refused read counts as damaged) and written only when all of these still hold:
+ * - the study `studyId` is there with `addedAt`, and its `labelFile ?? null` is `studyLabelFile`, the name the caller
+ *   read on it;
+ * - `expect: 'present'`: the read is ok and its `saved_at ?? null` is `savedAt ?? null`, the file the caller read;
+ *   `expect: 'missing'`: the read finds no file.
+ * A fresh name (`studyLabelFile` null) takes any read, as long as no study names `file` (case-insensitively): a leftover
+ * file there is replaced, as an import and Save edits replace one today. The file takes the study's flags as they are
+ * when it is written (withRecordFlags); the record's `saved_at` is the caller's. Then writeRecord's rule: a study deleted
+ * or re-added while the file was written loses that file, unless a study names it by then, and the call is skipped.
+ *
+ * The study is never touched: the caller names `file` on it after `written`. Skipped gives `changed` as its reason (an
+ * import passes `changed during the import`); a refused write gives REWRITE_FAILED, never the error's own message.
+ * Never rejects.
+ * @returns {Promise<{status: 'written'} | {status: 'skipped', reason: string} | {status: 'failed', reason: string}>}
+ */
+export async function replaceLabelRecord({
+  studyId, addedAt, file, studyLabelFile, expect, savedAt, record, changed = 'it changed during the run',
+}) {
+  while (saving) await writeEnded;
+  const release = holdWrite('rewrite');
+  try {
+    let read;
+    try {
+      read = await readLabelRecord(file);
+    } catch {
+      read = { status: 'damaged' };
+    }
+    const live = getState();
+    const owner = studyOf(live, studyId);
+    const expected = studyLabelFile ?? null;
+    if (!owner || owner.addedAt !== addedAt || (owner.labelFile ?? null) !== expected) return { status: 'skipped', reason: changed };
+    const asRead = expected === null
+      ? !fileNamedByStudy(live, file)
+      : (expect === 'present' && read?.status === 'ok' && (read.record?.saved_at ?? null) === (savedAt ?? null))
+        || (expect === 'missing' && read?.status === 'missing');
+    if (!asRead) return { status: 'skipped', reason: changed };
+    await saveLabelRecord(file, withRecordFlags(record, owner.flags));
+    const after = getState();
+    const kept = studyOf(after, studyId);
+    if (!kept || kept.addedAt !== addedAt) {
+      // Deleted or re-added while the file was written: the delete could not see this file.
+      if (!fileNamedByStudy(after, file)) deleteLabelRecord(file).catch(() => {});
+      return { status: 'skipped', reason: changed };
+    }
+    return { status: 'written' };
+  } catch {
+    return { status: 'failed', reason: REWRITE_FAILED };
+  } finally {
+    release();
   }
 }
 

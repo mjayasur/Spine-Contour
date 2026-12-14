@@ -5,7 +5,7 @@
  * CommonJS and main.js requires it. Mirrors renderer/data/persistence.js's STORE_VERSION;
  * test/store-io.test.js asserts they stay equal.
  */
-const { readFile, writeFile, rename, mkdir } = require('node:fs/promises');
+const { readFile, writeFile, rename, mkdir, copyFile, unlink } = require('node:fs/promises');
 const path = require('node:path');
 
 const STORE_VERSION = 1;
@@ -28,6 +28,101 @@ async function readJsonOrNull(filePath) {
   let raw;
   try { raw = await readFile(filePath, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   try { return JSON.parse(raw); } catch (_error) { return null; }
+}
+
+const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Like readJsonOrNull, but it tells a file that is not there from one that cannot be used. ENOENT is `missing`; any
+// other read error (EACCES, EBUSY, EISDIR), a parse failure, or a value that is not a plain object is `damaged`.
+async function readJsonStatus(filePath) {
+  let raw;
+  try { raw = await readFile(filePath, 'utf8'); } catch (error) {
+    return error.code === 'ENOENT' ? { status: 'missing' } : { status: 'damaged' };
+  }
+  let value;
+  try { value = JSON.parse(raw); } catch (_error) { return { status: 'damaged' }; }
+  return isPlainObject(value) ? { status: 'ok', value } : { status: 'damaged' };
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+// The width and height in a PNG's IHDR (bytes 16-23, big-endian), read from the first 24 bytes of base64 text
+// without decoding the image. Anything that is not a PNG header gives null.
+function pngSize(base64) {
+  if (typeof base64 !== 'string' || base64.length < 32) return null;
+  const head = Buffer.from(base64.slice(0, 32), 'base64');
+  if (head.length < 24 || !head.subarray(0, 8).equals(PNG_SIGNATURE) || head.toString('ascii', 12, 16) !== 'IHDR') return null;
+  const width = head.readUInt32BE(16);
+  const height = head.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+// What a stored result (a sidecar) says without its images: its id, its image size, and the model result.
+function sidecarFacts(sidecar) {
+  if (!isPlainObject(sidecar) || !sidecar.geometry) return null;
+  const size = pngSize(sidecar.image_png);
+  return {
+    predictionId: sidecar.prediction_id ?? null,
+    width: size ? size.width : null,
+    height: size ? size.height : null,
+    geometry: sidecar.geometry,
+    measurements: sidecar.measurements,
+    qc: sidecar.qc,
+  };
+}
+
+// (Final review FW-5) prediction-facts' answer from a readJsonStatus read of a sidecar, as read-label-record answers:
+// `{ status: 'missing' }` when there is no sidecar; `{ status: 'damaged' }` when the read was refused, the file is not
+// JSON, or it holds no stored result; else `{ status: 'ok', facts }`. A refused read is never taken for a missing one.
+function predictionFactsStatus(read) {
+  if (!read || read.status !== 'ok') return { status: read && read.status === 'missing' ? 'missing' : 'damaged' };
+  const facts = sidecarFacts(read.value);
+  return facts ? { status: 'ok', facts } : { status: 'damaged' };
+}
+
+// Copy a file aside: 'saved', 'none' when there is no file (any older backup of it is removed too), 'failed' otherwise.
+async function backupFile(src, backup) {
+  try {
+    await copyFile(src, backup);
+    return 'saved';
+  } catch (error) {
+    if (error.code !== 'ENOENT') return 'failed';
+  }
+  try {
+    await unlink(backup);
+  } catch (error) {
+    if (error.code !== 'ENOENT') return 'failed';
+  }
+  return 'none';
+}
+
+// Settle a backup. 'restore' puts it back over src ('restored'), or with no backup removes src ('removed');
+// 'discard' removes the backup ('discarded'). A file that is already gone is not an error; anything else is 'failed'.
+async function settleBackup(src, backup, op) {
+  if (op === 'discard') {
+    try { await unlink(backup); } catch (error) { if (error.code !== 'ENOENT') return 'failed'; }
+    return 'discarded';
+  }
+  if (op !== 'restore') return 'failed';
+  try {
+    await rename(backup, src);
+    return 'restored';
+  } catch (error) {
+    if (error.code !== 'ENOENT') return 'failed';
+  }
+  try { await unlink(src); } catch (error) { if (error.code !== 'ENOENT') return 'failed'; }
+  return 'removed';
+}
+
+// (Final review M4-1) The ids settle-prediction-backups works through, each once: `restore` then `discard`, each list
+// without repeats, and an id named in both only restored, never discarded (a discard first would delete the very copy
+// its restore puts back). Anything that is not a list reads as empty. The import's caller already sends disjoint
+// lists; this keeps a later caller from losing a film's own result.
+function settleLists(request) {
+  const list = value => (Array.isArray(value) ? [...new Set(value)] : []);
+  const restore = list(request && request.restore);
+  const restored = new Set(restore);
+  return { restore, discard: list(request && request.discard).filter(id => !restored.has(id)) };
 }
 
 function writeStudyStore(storePath, studies) {
@@ -64,4 +159,5 @@ async function readStudyStore(storePath) {
   return parsed;
 }
 
-module.exports = { STORE_VERSION, isValidStoreShape, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic };
+module.exports = { STORE_VERSION, isValidStoreShape, readStudyStore, writeStudyStore, readJsonOrNull, writeJsonAtomic,
+  readJsonStatus, pngSize, sidecarFacts, predictionFactsStatus, backupFile, settleBackup, settleLists };

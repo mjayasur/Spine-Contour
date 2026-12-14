@@ -25,8 +25,9 @@ import { dragWindow, windowText } from '../viewer/window-level.js';
 import {
   enterLevelEditor, requestExit, keepEditing, placePoint, undoPlacedPoint, restorePlacing, selectPlacingStep, cancelPlace,
   aimHandle, cancelAim, placeAimedPoint, resumePlace, removeFocusedPart,
-  fitPlacing, setFocusedHandle, selectLevelRow, commitHandleMove, resetLevelsToModel,
+  fitPlacing, setFocusedHandle, selectLevelRow, commitHandleMove, resetLevelsToModel, hasStashedEditor,
 } from '../level-editor.js';
+import { REVIEW_IMPORTING } from '../data/status.js';
 // (2026-10-11, gate feedback G3 and G4; plan D15-D17) The window / level belongs to the view, in every mode.
 import { windowFor, openWindowPanel, ensureWindowLoaded, closeWindowPanel, setWindow, resetWindow } from '../film-window.js';
 
@@ -1640,10 +1641,16 @@ export function mountViewer(container) {
     // Re-run answers to ANY run in flight and to a batch, because only one run is allowed at a time.
     // (2026-10-10, ruling R17) And not while editing: a run would replace the levels under the editor and
     // drop its unsaved edits without the exit prompt, and edit mode hides the RUNNING card and its Cancel.
+    // (Plan 2026-12-12 Task 6) Nor while a bundle import runs (P19: it may rewrite this film), nor for a film whose
+    // editor is stashed with unsaved changes (P11, HW12: a run would replace the levels the person is working on).
+    const importing = state.flagsBusy === 'import';
+    const stashed = hasStashedEditor(study.id);
     rerunButton.disabled = !hasResult || Boolean(state.running) || Boolean(state.batch) || filmStatus === 'loading' || !inferenceView(study.view) || Boolean(regionRunReason(study))
-      || state.editing;
+      || state.editing || importing || stashed;
     rerunButton.title = state.editing ? 'Finish editing before re-running segmentation'
-      : inferenceView(study.view) ? 'Re-run segmentation' : unsupportedViewReason(study.view);
+      : importing ? REVIEW_IMPORTING
+        : stashed ? 'Save or discard this film\'s edits before re-running'
+          : inferenceView(study.view) ? 'Re-run segmentation' : unsupportedViewReason(study.view);
     editButton.setAttribute('aria-pressed', String(state.editing));
     editButton.classList.toggle('is-active', state.editing);
     const editButtonLabel = state.editing ? 'Done editing' : 'Edit segmentation';

@@ -1072,3 +1072,32 @@ test('an edited C7 whose model had no centroid but the annotator placed one list
   assert.deepEqual(record.levels.C7.model_corners, { sa: [10, 110], sp: [20, 110], ia: [10, 120], ip: [20, 120] });
   assert.deepEqual(validateAgainst(SCHEMA, record).errors, []);
 });
+
+// ---------- recordHeadModels (plan 2026-12-12 Task 2, ruling P23) ----------
+
+import { recordHeadModels } from '../renderer/data/label-record.js';
+
+test('recordHeadModels reads each head by id, with its own circle and its model circle', () => {
+  assert.deepEqual(recordHeadModels(EXAMPLE), {
+    FH1: { state: 'segmented', circle: { center: [728, 2346], radius: 136 }, modelCircle: null },
+    FH2: { state: 'edited', circle: { center: [795, 2302], radius: 141 }, modelCircle: { center: [792, 2302], radius: 143 } },
+  });
+  const swapped = structuredClone(EXAMPLE);
+  swapped.femoral_heads.reverse();
+  assert.deepEqual(recordHeadModels(swapped), recordHeadModels(EXAMPLE), 'by id, not by place in the list');
+  const flat = structuredClone(EXAMPLE);
+  flat.femoral_heads[0].radius = 0;
+  flat.femoral_heads[1].center = ['x', 2302];
+  flat.femoral_heads[1].model_circle = { center: [792, 2302], radius: -1 };
+  const read = recordHeadModels(flat);
+  assert.equal(read.FH1.circle, null, 'radius 0');
+  assert.equal(read.FH2.circle, null, 'a non-numeric centre');
+  assert.equal(read.FH2.modelCircle, null);
+  const none = structuredClone(EXAMPLE); delete none.femoral_heads;
+  assert.deepEqual(recordHeadModels(none), { FH1: null, FH2: null });
+  assert.deepEqual(recordHeadModels(null), { FH1: null, FH2: null });
+  const lone = structuredClone(EXAMPLE); lone.femoral_heads = [EXAMPLE.femoral_heads[1]];
+  assert.equal(recordHeadModels(lone).FH1, null);
+  const fresh = recordHeadModels(EXAMPLE);
+  assert.notEqual(fresh.FH1.circle.center, EXAMPLE.femoral_heads[0].center, 'the centres are copies');
+});

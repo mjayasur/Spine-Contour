@@ -6,7 +6,9 @@ import { reviewReasons, S1_CONFIDENCE_LIMIT } from '../renderer/data/status.js';
 import {
   isReviewed, displayStatus, reviewedLabel, reviewBlockedReason,
   REVIEW_DEMO, REVIEW_NOTHING, REVIEW_RUNNING, REVIEW_PENDING, REVIEW_FAILED,
+  REVIEW_MOVED, withReviewMoved, reviewMovedText, reviewPatch, REVIEW_IMPORTING,
 } from '../renderer/data/status.js';
+import { measurementWarnings } from '../renderer/components/measurements.js';
 
 test('weak S1 and weak spine location require review despite a good femoral fit and consistent angles', () => {
   const study = { measurements: { PI: 60, PT: 20, SS: 40 }, qc: {
@@ -216,6 +218,16 @@ test('reviewBlockedReason: demo, then running, then nothing to review, then pend
   assert.equal(reviewBlockedReason({ study: null }), REVIEW_NOTHING);
 });
 
+// (Plan 2026-12-12 Task 6, P19) Mark reviewed waits out a bundle import, whatever else holds; a demo still says it is
+// never saved.
+test('reviewBlockedReason refuses during an import, after the demo check', () => {
+  assert.equal(REVIEW_IMPORTING, 'Wait for the import to finish', 'a title and a note: no closing period (final review FW-11)');
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, importing: true }), REVIEW_IMPORTING);
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', measurements: null }, importing: true }), REVIEW_IMPORTING);
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-0042', source: 'demo', ...CLEAN }, importing: true }), REVIEW_DEMO);
+  assert.equal(reviewBlockedReason({ study: { id: 'SP-1000', source: 'real', ...CLEAN }, importing: false }), null);
+});
+
 // The two v1.0.6/v1.0.7 rules meet here. His manual-edit reason (renderer/data/status.js,
 // landmarkReviewReasons) says the original model scores do not assess a human's corrections;
 // main's review mark outranks every reason and reads Reviewed. Neither cancels the other: the
@@ -263,4 +275,59 @@ test('anatomical cervical results retain their review warnings without unrelated
   assert.ok(reasons.some(reason => reason.includes('C2/C7')));
   assert.ok(reasons.includes(study.qc.warnings[0]));
   assert.ok(!reasons.some(reason => reason.includes('S1')));
+});
+
+// (Plan 2026-12-12 Task 3; design HW11, ruling P5) A film that loses its review mark to a re-run or an import carries
+// the moved codes in qc, which reads as a To Review reason, first, in the status reasons and in the Measurements panel.
+test('a review_moved key reads Needs review and names the codes', () => {
+  const study = { measurements: CLEAN.measurements, qc: { review_moved: { by: 'rerun', codes: ['L3', 'L4'] } } };
+  assert.equal(deriveStatus(study), 'rev');
+  assert.equal(reviewReasons(study)[0], 'Re-run moved L3, L4 since the review — check them');
+  assert.equal(reviewMovedText({ review_moved: { by: 'import', codes: ['L3'] } }), 'L3 differs from the reviewed film — check it');
+  assert.equal(reviewMovedText({ review_moved: { by: 'rerun', codes: ['FH1'] } }), 'Re-run moved Head 1 since the review — check it');
+  assert.equal(reviewMovedText({ review_moved: { by: 'import', codes: ['T1', 'FH2'] } }),
+    'T1 endplate, Head 2 differ from the reviewed film — check them');
+  assert.equal(reviewMovedText({ review_moved: { by: 'import', codes: ['L3', 'L4'] } }), 'L3, L4 differ from the reviewed film — check them');
+  assert.equal(reviewMovedText({ review_moved: { by: 'rerun', codes: ['T4'] } }), 'Re-run moved T4 centroid since the review — check it');
+  // the line comes first, ahead of the inconsistency reason too
+  const inconsistent = { measurements: { PI: 50, PT: 20, SS: 28 }, qc: study.qc };
+  assert.equal(reviewReasons(inconsistent)[0], 'Re-run moved L3, L4 since the review — check them');
+  assert.match(reviewReasons(inconsistent)[1], /inconsistent/);
+  // the key is written by withReviewMoved, which keeps the rest of qc and stores codes, not names
+  assert.equal(REVIEW_MOVED, 'review_moved');
+  const qc = { models: { vertebrae: 'x' } };
+  assert.deepEqual(withReviewMoved(qc, 'rerun', ['FH1']), { models: { vertebrae: 'x' }, review_moved: { by: 'rerun', codes: ['FH1'] } });
+  assert.deepEqual(qc, { models: { vertebrae: 'x' } }, 'qc is not mutated');
+  assert.deepEqual(withReviewMoved(null, 'import', ['L3']), { review_moved: { by: 'import', codes: ['L3'] } });
+  // no key, or one no run or import wrote, gives no line
+  for (const value of [undefined, null, {}, { by: 'rerun', codes: [] }, { by: 'other', codes: ['L3'] }, { by: 'rerun', codes: 'L3' }]) {
+    assert.equal(reviewMovedText({ review_moved: value }), null, JSON.stringify(value));
+  }
+  assert.equal(reviewMovedText(null), null);
+  assert.equal(deriveStatus({ ...CLEAN, qc: { ...CLEAN.qc, review_moved: null } }), 'seg');
+});
+
+test('marking reviewed drops the review_moved line; unmarking leaves qc alone', () => {
+  const study = { qc: { review_moved: { by: 'rerun', codes: ['L3'] }, models: { vertebrae: 'x' } } };
+  assert.deepEqual(reviewPatch(study, '2026-12-12T00:00:00.000Z').qc, { models: { vertebrae: 'x' } });
+  assert.equal(reviewPatch(study, null).qc, study.qc);
+  assert.equal(reviewPatch(study, '2026-12-12T00:00:00.000Z').reviewedAt, '2026-12-12T00:00:00.000Z');
+  assert.equal(reviewPatch(study, null).reviewedAt, null);
+  assert.ok(study.qc.review_moved, 'the study is not mutated');
+  const plain = { qc: { models: { vertebrae: 'x' } } };
+  assert.equal(reviewPatch(plain, '2026-12-12T00:00:00.000Z').qc, plain.qc, 'a qc with no line is kept as it is');
+  assert.equal(reviewPatch({ qc: null }, '2026-12-12T00:00:00.000Z').qc, null);
+});
+
+test('the Measurements panel shows the review_moved line on every region', () => {
+  const line = 'Re-run moved C7, L3 since the review — check them';
+  const qc = { models: { vertebrae: 'dual_hrnet' }, manual_edits: { landmarks: true }, review_moved: { by: 'rerun', codes: ['C7', 'L3'] } };
+  for (const region of ['cervical', 'full_spine', 'lumbar']) {
+    const warnings = measurementWarnings(qc, region);
+    assert.equal(warnings[0], line, region);
+    assert.equal(warnings.filter(warning => warning === line).length, 1, region);
+  }
+  const { review_moved: _line, ...without } = qc;
+  assert.deepEqual(measurementWarnings(qc, 'full_spine').slice(1), measurementWarnings(without, 'full_spine'), 'nothing else changes');
+  assert.deepEqual(measurementWarnings(qc, 'lumbar').slice(1), measurementWarnings(without, 'lumbar'));
 });

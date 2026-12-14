@@ -32,3 +32,8 @@ export function isHandPlaced(study) {
 export function hasStoredImage(study) {
   return study?.source === 'real' && Boolean(study.measurements && study.geometry) && !isHandPlaced(study);
 }
+
+// A stored model result: measurements and geometry from a model run that did not fail, not placed by hand.
+export function hasModelResult(study) {
+  return study.measurements != null && study.geometry != null && !study.processingError && !isHandPlaced(study);
+}

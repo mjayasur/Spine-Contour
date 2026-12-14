@@ -1,7 +1,7 @@
 import { segmentalRows } from '../data/segmental.js';
 import { cervicalRows, studyRegion } from '../data/cervical.js';
 import { globalSvaRows } from '../data/global-sva.js';
-import { landmarkReviewReasons } from '../data/status.js';
+import { landmarkReviewReasons, reviewMovedText } from '../data/status.js';
 import { el, clear } from '../dom.js';
 import { getState, setState } from '../store.js';
 import { calibrationSummary } from '../data/calibration.js';
@@ -18,10 +18,14 @@ const CVA_EXTRA_WARNINGS = new Set([
   'Anterior orientation was selected automatically from regional crop agreement; confirm it before accepting measurements.',
 ]);
 
+// (Plan 2026-12-12 Task 3, ruling P5) The review_moved line comes first on every region; the cervical and full-spine
+// filter never removes it.
 export function measurementWarnings(qc, region) {
   const warnings = landmarkReviewReasons(qc);
-  return region === 'cervical' || region === 'full_spine'
+  const shown = region === 'cervical' || region === 'full_spine'
     ? warnings.filter((warning) => !CVA_EXTRA_WARNINGS.has(warning)) : warnings;
+  const moved = reviewMovedText(qc);
+  return moved ? [moved, ...shown] : shown;
 }
 
 function formatRowValue(row) {

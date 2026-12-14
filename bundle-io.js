@@ -15,7 +15,7 @@ const { createHash } = require('node:crypto');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const path = require('node:path');
-const { writeJsonAtomic, readJsonOrNull } = require('./store-io.js');
+const { writeJsonAtomic, readJsonOrNull, sidecarFacts } = require('./store-io.js');
 
 // Mirrors renderer/data/bundle.js's BUNDLE_SCHEMA so this root module stays standalone (it cannot import the
 // renderer's ES modules); test/bundle-io.test.js asserts the two stay equal.
@@ -242,14 +242,15 @@ async function readJsonObject(file) {
   }
 }
 
-// A JSON file the manifest names: 'absent' when it names none or none is there, 'parsed' when it is an object, and
-// 'unreadable' when it is there and does not parse as one. The parsed value is dropped: a sidecar or calibration is
-// checked here, never handed to the renderer (PB2).
+// A JSON file the manifest names: `{ status, value }`, status 'absent' when it names none or none is there, 'parsed'
+// when it is an object (value is that object), and 'unreadable' when it is there and does not parse as one. A sidecar's
+// value is reduced to its facts (no images) and a calibration's is dropped: neither reaches the renderer whole (PB2).
 async function namedJson(studyDir, name) {
-  if (name === null) return 'absent';
+  if (name === null) return { status: 'absent', value: null };
   const file = path.join(studyDir, name);
-  if (!(await isFile(file))) return 'absent';
-  return (await readJsonObject(file)) === null ? 'unreadable' : 'parsed';
+  if (!(await isFile(file))) return { status: 'absent', value: null };
+  const value = await readJsonObject(file);
+  return value === null ? { status: 'unreadable', value: null } : { status: 'parsed', value };
 }
 
 const optionalName = value => value === null || value === undefined || isSafeName(value);
@@ -275,7 +276,7 @@ async function readEntry(root, row) {
   if (relative === null) {
     return {
       dir, manifest: row, study: null, record: null,
-      has: { prediction: false, calibration: false, film: false }, filmPath: null, problems: ['unsafe path'],
+      has: { prediction: false, calibration: false, film: false }, filmPath: null, model: null, problems: ['unsafe path'],
     };
   }
   const studyDir = path.join(root, row.dir);
@@ -290,27 +291,28 @@ async function readEntry(root, row) {
   // The sidecar and the calibration are parsed as study.json is (ruling S38): one that is there and does not parse makes
   // the entry malformed before the prompt, named in it and in the toast, instead of stopping the placement later.
   const prediction = await namedJson(studyDir, relative.prediction);
-  if (prediction === 'unreadable') problems.push('sidecar unreadable');
+  if (prediction.status === 'unreadable') problems.push('sidecar unreadable');
   const calibration = await namedJson(studyDir, relative.calibration);
-  if (calibration === 'unreadable') problems.push('calibration unreadable');
+  if (calibration.status === 'unreadable') problems.push('calibration unreadable');
   const filmPath = relative.film === null ? null : path.join(studyDir, relative.film);
   const has = {
-    prediction: prediction === 'parsed',
-    calibration: calibration === 'parsed',
+    prediction: prediction.status === 'parsed',
+    calibration: calibration.status === 'parsed',
     film: filmPath !== null && await isFile(filmPath),
   };
-  return { dir, manifest: row, study, record, has, filmPath: has.film ? filmPath : null, problems };
+  return { dir, manifest: row, study, record, has, filmPath: has.film ? filmPath : null, model: sidecarFacts(prediction.value), problems };
 }
 
 /**
  * Read a bundle folder: `{ manifest, entries }`, one entry per manifest row, in order, each
- * `{ dir, manifest, study, record, has: { prediction, calibration, film }, filmPath, problems }`. `study` and `record`
+ * `{ dir, manifest, study, record, has: { prediction, calibration, film }, filmPath, model, problems }`. `model` is the
+ * sidecar's facts (`sidecarFacts`: its id, image size, geometry, measurements and qc), null when there is no usable one. `study` and `record`
  * are the parsed study.json and label record (null when unreadable), `filmPath` the absolute path of the film (null
  * unless the row names one and it is there). `has.prediction` and `has.calibration` are true only when the named file
  * is there and parses as a JSON object; one that is there and does not parse adds the problem `sidecar unreadable` or
  * `calibration unreadable` (ruling S38). A row with any unsafe path is not read at all: `problems` is
- * `['unsafe path']`, everything else null or false. Sidecars and calibrations are parsed, checked and dropped, and
- * films only checked for: none of them reaches the result. Rejects when the folder is not a bundle, or was written by
+ * `['unsafe path']`, everything else null or false. Sidecars are parsed, checked and reduced to `model`, calibrations parsed, checked and dropped, and
+ * films only checked for: none of them reaches the result whole. Rejects when the folder is not a bundle, or was written by
  * a newer app.
  */
 async function readBundle(dir) {

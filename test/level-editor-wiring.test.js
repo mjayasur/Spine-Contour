@@ -22,7 +22,7 @@ import {
   restorePlacing, fitPlacing, writeReviewRecord, saveLevelEdits, hasStashedEditor, forgetLevelEditor, commitHandleMove,
   revertPlacedLevel, setLevelComment, discardLevelEdits, resetLevelsToModel, clearPlacedLevel, toggleLevelGroup,
   aimHandle, cancelAim, placeAimedPoint, setFocusedHandle, cancelPlace, resumePlace, removeFocusedPart, syncRecordFlags,
-  recordWritesSettled,
+  recordWritesSettled, replaceLabelRecord, labelWritesIdle, editorHoldsEdits,
 } from '../renderer/level-editor.js';
 import { projectionIsEmpty, projectGeometry } from '../renderer/data/level-projection.js';
 import { openEditor, setLevelGeometry, toggleVisible } from '../renderer/data/levels.js';
@@ -1505,7 +1505,49 @@ test('Fix wave 2: Edit on a film holding one circle the record calls Head 2 comm
     await settle();
     assert.equal(commits.length, 0, 'no heal');
     assert.equal(studyOf(study.id).reviewedAt, study.reviewedAt, 'the Reviewed mark survives');
-    assert.equal(unsavedCount(getState().levelEditor), 0);
+    const opened = getState().levelEditor;
+    assert.equal(unsavedCount(opened), 0);
+    // (Plan 2026-12-12 Task 2) The record is in step with the model (a hidden Head 1, a placed Head 2 whose slot holds
+    // no model circle), so the heads are not re-keyed: Head 1 stays hidden and Head 2 stays the placed circle.
+    assert.equal(opened.levels.FH1.visible, false, 'Head 1 stays hidden');
+    assert.equal(opened.levels.FH1.geometry, null);
+    assert.equal(levelState(opened.levels.FH2, opened.model.FH2), 'manual', 'Head 2 stays placed by hand');
+    assert.deepEqual(opened.levels.FH2.geometry.center, [140, 400]);
+  }));
+});
+
+// (Plan 2026-12-12 Task 2, ruling P23) A record saved against an older run that listed the heads the other way round
+// (a re-run that could not rewrite the file): Edit re-keys the record's heads to the stored result's slots, so the
+// untouched head reads Segmented and only the hand head reads Edited, against the circle it was edited from.
+test('Edit re-keys a stale record\'s heads to the stored result\'s slots', async () => {
+  const id = 'SP-9587';
+  const oldRun = { ...lumbarGeometry(), femoral_circles: [[135, 512, 32], [120, 520, 30]] };
+  let old = openEditor({ study: { id, geometry: oldRun }, region: 'lumbar', modelGeometry: oldRun, saved: null });
+  old = setLevelGeometry(old, 'FH1', { center: [140, 510], radius: 32, rim: null });
+  const study = segmentedFilm(id, {
+    reviewedAt: null, labelFile: `lumbar_${id.slice(3)}.label.json`,
+    geometry: { ...lumbarGeometry(), femoral_circles: [[120, 520, 30], [140, 510, 32]] },
+  });
+  const record = toLabelRecord({
+    editor: old, study, image: { file: 'x', sha256: SHA, width: IMAGE.width, height: IMAGE.height },
+    model: { name: 'unet', version: 'onnx-1a2b3c' }, savedAt: '2026-12-01T09:00:00.000Z',
+  });
+  assert.equal(record.femoral_heads[0].state, 'edited', 'precondition: Head 1 edited against the old run');
+  const commits = [];
+  wire(commits, NO_FILM, { getPrediction: snapshotOf(lumbarGeometry()) });
+  const bridge = labelBridge();
+  bridge.spineContour.loadLabelRecord = async () => structuredClone(record);
+  await withBridge(bridge, () => withStore(study, async () => {
+    await enterLevelEditor(study.id);
+    await settle();
+    const opened = getState().levelEditor;
+    assert.equal(commits.length, 0, 'no heal');
+    assert.deepEqual(opened.levels.FH1.geometry.center, [120, 520]);
+    assert.equal(levelState(opened.levels.FH1, opened.model.FH1), 'segmented');
+    assert.deepEqual(opened.levels.FH2.geometry.center, [140, 510]);
+    assert.equal(levelState(opened.levels.FH2, opened.model.FH2), 'edited');
+    assert.deepEqual(opened.model.FH2.center, [135, 512]);
+    assert.equal(unsavedCount(opened), 0);
   }));
 });
 
@@ -1975,5 +2017,294 @@ test('a Save edits in flight holds recordWritesSettled back', async () => {
     hold.release();
     await save;
     assert.equal(await settledYet(settled), true, 'settled once the save ends');
+  }));
+});
+
+// ---------------------------------------------------------------------------
+// (Hand work through re-runs and imports, plan 2026-12-12 Task 5, P17) A re-run or an import rewrites a film's
+// annotation file through replaceLabelRecord, which takes the write latch with its own kind, 'rewrite'. It reads the
+// file again first (Task 4's readLabelRecord: missing, damaged or ok) and writes only when the study, its addedAt, its
+// labelFile and that read are what the caller expected; the file takes the study's flags as they are when it is
+// written, and the study itself is never touched (the caller names the file on it, after `written`).
+
+const REWRITE_FAILED = 'its annotation file could not be written';
+const CHANGED = { status: 'skipped', reason: 'it changed during the run' };
+
+// labelBridge with the main process's readLabelRecord: `read` is its answer, or a function of the name that gives it
+// (or throws, for a read that is refused). Every read is recorded.
+function rewriteBridge(read, onSave = null) {
+  const bridge = labelBridge(onSave);
+  bridge.reads = [];
+  bridge.spineContour.readLabelRecord = async (name) => {
+    bridge.reads.push(name);
+    return typeof read === 'function' ? read(name) : structuredClone(read);
+  };
+  return bridge;
+}
+
+// The rewritten record a caller hands over (Task 2's mergedRecord builds it; near enough here), dated `savedAt`.
+const rewritten = (savedAt) => ({
+  study: 'rewritten', saved_at: savedAt, app_version: '1.9.1', comment: 'kept', flags: [],
+  levels: { L4: { state: 'edited', source: 'annotator' } },
+});
+
+// The call a re-run makes for `study`: its own file, read earlier with saved_at 'T0'. `patch` changes any argument.
+const rewriteOf = (study, patch = {}) => replaceLabelRecord({
+  studyId: study.id, addedAt: study.addedAt, file: study.labelFile, studyLabelFile: study.labelFile ?? null,
+  expect: 'present', savedAt: 'T0', record: rewritten('T0'), ...patch,
+});
+
+test('replaceLabelRecord writes over the file it read, with the study\'s flags, and keeps the date it was given', async () => {
+  const file = 'lumbar_9541.label.json';
+  const study = segmentedFilm('SP-9541', { labelFile: file, flags: ['cement'] });
+  wire([], NO_FILM);
+  // The study's flags change while the file is read: the file takes the flags the study holds when it is written.
+  let studies = null;
+  let bridge = rewriteBridge(() => {
+    setFlags(study.id, ['revision']);
+    studies = getState().studies;
+    return { status: 'ok', record: { saved_at: 'T0', flags: ['cement'] } };
+  });
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study), { status: 'written' });
+    assert.deepEqual(bridge.reads, [file], 'the file is read again first');
+    assert.equal(bridge.saved.length, 1, 'one save');
+    assert.equal(bridge.saved[0].name, file, 'over the file it read');
+    assert.deepEqual(bridge.saved[0].record, { ...rewritten('T0'), flags: ['revision'] }, 'the record given, with the live study\'s flags');
+    assert.equal(bridge.saved[0].record.saved_at, 'T0', 'and the date it was given');
+    assert.equal(getState().studies, studies, 'the study is never touched');
+    assert.equal(await settledYet(recordWritesSettled()), true, 'the latch is free again');
+  }));
+
+  // A save the main process refuses: failed, with the fixed reason, never the error's own message (it can carry a path).
+  bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T0' } }, async () => {
+    throw new Error('EACCES: permission denied, open \'C:\\Users\\someone\\labels\\lumbar_9541.label.json\'');
+  });
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study), { status: 'failed', reason: REWRITE_FAILED });
+    assert.equal(bridge.saved.length, 1, 'one attempt');
+    assert.equal(studyOf(study.id), study, 'the study is untouched');
+    assert.equal(await settledYet(recordWritesSettled()), true, 'the latch is free again');
+  }));
+
+  // Deleted while the file was written (writeRecord's rule): the delete could not see the file, so it is removed here,
+  // unless a study names it by then (compared case-insensitively).
+  bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T0' } }, async () => remove(study.id));
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study), CHANGED);
+    await settle();
+    assert.deepEqual(bridge.deleted, [file], 'the file is removed');
+  }));
+  const readded = { ...study, addedAt: '2099-01-01T00:00:00.000Z', labelFile: file.toUpperCase() };
+  bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T0' } }, async () => setState({ studies: [readded] }));
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study), CHANGED, 're-added under the same id meanwhile');
+    await settle();
+    assert.deepEqual(bridge.deleted, [], 'a study names the file now: it stays');
+  }));
+});
+
+test('replaceLabelRecord skips a file whose saved_at changed since it was read', async () => {
+  const file = 'lumbar_9542.label.json';
+  const study = segmentedFilm('SP-9542', { labelFile: file });
+  wire([], NO_FILM);
+  // Saved again since the caller read it (a Save edits or a Mark reviewed in between): its saved_at moved on.
+  let bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T1' } });
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study), CHANGED);
+    assert.deepEqual(await rewriteOf(study, { changed: 'changed during the import' }),
+      { status: 'skipped', reason: 'changed during the import' }, 'the caller names the reason');
+    assert.equal(bridge.saved.length, 0, 'nothing written');
+    assert.equal(await settledYet(recordWritesSettled()), true, 'the latch is free again');
+  }));
+
+  // A record with no saved_at reads as null (`?? null`): it matches an expected null, never a date.
+  bridge = rewriteBridge({ status: 'ok', record: { flags: [] } });
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study), CHANGED, 'no date on file, T0 expected');
+    assert.deepEqual(await rewriteOf(study, { savedAt: null }), { status: 'written' }, 'no date on file, none expected');
+  }));
+
+  // The file went, or cannot be read (a refused read counts as damaged), since the caller read it.
+  const gone = [{ status: 'missing' }, { status: 'damaged' }, () => { throw new Error('The application bridge is unavailable.'); }];
+  for (const read of gone) {
+    bridge = rewriteBridge(read);
+    await withBridge(bridge, () => withStore(study, async () => {
+      assert.deepEqual(await rewriteOf(study), CHANGED, read.status ?? 'a refused read');
+      assert.equal(bridge.saved.length, 0);
+    }));
+  }
+
+  // The study deleted, re-added (another addedAt) or naming another file by the time the file has been read.
+  const changes = [
+    ['deleted', () => remove(study.id)],
+    ['re-added', () => setState((s) => ({ studies: s.studies.map((x) => (x.id === study.id ? { ...x, addedAt: '2099-01-01T00:00:00.000Z' } : x)) }))],
+    ['naming another file', () => setState((s) => ({ studies: s.studies.map((x) => (x.id === study.id ? { ...x, labelFile: 'lumbar_9542-2.label.json' } : x)) }))],
+  ];
+  for (const [what, change] of changes) {
+    bridge = rewriteBridge(() => {
+      change();
+      return { status: 'ok', record: { saved_at: 'T0' } };
+    });
+    await withBridge(bridge, () => withStore(study, async () => {
+      assert.deepEqual(await rewriteOf(study), CHANGED, what);
+      assert.equal(bridge.saved.length, 0, `${what}: nothing written`);
+    }));
+  }
+});
+
+test('replaceLabelRecord creates a file only when none is there', async () => {
+  const fresh = 'lumbar_9543.label.json';
+  wire([], NO_FILM);
+  // A fresh name: the study names no file yet, and none is there.
+  const study = segmentedFilm('SP-9543', { flags: ['cement'] });
+  let bridge = rewriteBridge({ status: 'missing' });
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.deepEqual(await rewriteOf(study, { file: fresh, studyLabelFile: null, expect: 'missing' }), { status: 'written' });
+    assert.deepEqual(bridge.reads, [fresh]);
+    assert.deepEqual(bridge.saved, [{ name: fresh, record: { ...rewritten('T0'), flags: ['cement'] } }]);
+    assert.equal(studyOf(study.id).labelFile, null, 'the caller names the file on the study, after written');
+  }));
+
+  // The counterpart: a study that already holds the name expects no file there, and the read finds one.
+  const holder = segmentedFilm('SP-9543', { labelFile: 'x.label.json' });
+  bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T0' } });
+  await withBridge(bridge, () => withStore(holder, async () => {
+    const call = { file: 'x.label.json', studyLabelFile: 'x.label.json', expect: 'missing' };
+    assert.deepEqual(await rewriteOf(holder, call), CHANGED);
+    assert.equal(bridge.saved.length, 0, 'nothing written over it');
+  }));
+});
+
+test('replaceLabelRecord replaces a leftover file at a fresh name no study holds', async () => {
+  const file = 'lumbar_9544.label.json';
+  const study = segmentedFilm('SP-9544');
+  const call = { file, studyLabelFile: null, expect: 'missing' };
+  wire([], NO_FILM);
+  // A leftover file at the fresh name (an orphan, a failed unlink): replaced, whatever the read finds there.
+  for (const read of [{ status: 'ok', record: { saved_at: 'T9' } }, { status: 'damaged' }]) {
+    const bridge = rewriteBridge(read);
+    await withBridge(bridge, () => withStore(study, async () => {
+      assert.deepEqual(await rewriteOf(study, call), { status: 'written' }, read.status);
+      assert.deepEqual(bridge.saved.map(({ name }) => name), [file], read.status);
+    }));
+  }
+
+  // Another live study names that file (in another case): it is that study's record, and nothing is written over it.
+  const other = segmentedFilm('SP-9545', { labelFile: file.toUpperCase() });
+  const bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T9' } });
+  await withBridge(bridge, () => withStore(study, async () => {
+    setState((s) => ({ studies: [...s.studies, other] }));
+    assert.deepEqual(await rewriteOf(study, call), CHANGED);
+    assert.equal(bridge.saved.length, 0);
+  }));
+});
+
+test('replaceLabelRecord writes to the name a study already holds when that file is missing', async () => {
+  const call = { file: 'x.label.json', studyLabelFile: 'x.label.json', expect: 'missing' };
+  wire([], NO_FILM);
+  const holder = segmentedFilm('SP-9546', { labelFile: 'x.label.json' });
+  let bridge = rewriteBridge({ status: 'missing' });
+  await withBridge(bridge, () => withStore(holder, async () => {
+    assert.deepEqual(await rewriteOf(holder, call), { status: 'written' });
+    assert.deepEqual(bridge.saved.map(({ name }) => name), ['x.label.json']);
+  }));
+
+  // A study added this session has no labelFile key at all: studyLabelFile null matches it.
+  const { labelFile: _none, ...added } = segmentedFilm('SP-9546');
+  assert.equal(Object.hasOwn(added, 'labelFile'), false, 'precondition: no labelFile key');
+  bridge = rewriteBridge({ status: 'missing' });
+  await withBridge(bridge, () => withStore(added, async () => {
+    assert.deepEqual(await rewriteOf(added, { ...call, studyLabelFile: null }), { status: 'written' });
+    assert.deepEqual(bridge.saved.map(({ name }) => name), ['x.label.json']);
+  }));
+});
+
+test('a Save edits clicked during a rewrite waits for it instead of being dropped', async () => {
+  const file = 'lumbar_9547.label.json';
+  const study = segmentedFilm('SP-9547', { reviewedAt: null, labelFile: file });
+  wire([], NO_FILM, { getPrediction: snapshotOf(lumbarGeometry()) });
+  const holds = [heldSave(), heldSave()];
+  const bridge = rewriteBridge({ status: 'ok', record: { saved_at: 'T0' } }, () => holds.find((hold) => hold.armed)?.onSave() ?? null);
+  await withBridge(bridge, () => withStore(study, async () => {
+    await enterLevelEditor(study.id);
+    toggleLevelVisible('T1');
+    holds[0].armed = true;
+    const rewrite = rewriteOf(study);
+    await holds[0].reached;
+    const save = saveLevelEdits();
+    await settle();
+    assert.equal(bridge.saved.length, 1, 'the save waits for the rewrite');
+    holds[0].release();
+    assert.deepEqual(await rewrite, { status: 'written' });
+    await save;
+    assert.equal(bridge.saved.length, 2, 'the rewrite, then the save');
+    const [first, second] = bridge.saved;
+    assert.equal(first.record.study, 'rewritten', 'the rewrite first');
+    assert.equal(second.name, file);
+    assert.notEqual(second.record.levels.T1.state, 'not_visible', 'then the save, with the editor\'s levels');
+    assert.equal(getState().toast, 'Saved 1 edit to the label record.');
+
+    // The other way round: a rewrite asked for while Save edits is writing waits for it before it reads the file.
+    toggleLevelVisible('T1');
+    holds[1].armed = true;
+    const again = saveLevelEdits();
+    await holds[1].reached;
+    const late = rewriteOf(study);
+    await settle();
+    assert.deepEqual(bridge.reads, [file], 'not read while the save writes');
+    holds[1].release();
+    await again;
+    assert.deepEqual(await late, { status: 'written' });
+    assert.deepEqual(bridge.saved.map(({ record }) => (record.study === 'rewritten' ? 'rewrite' : 'edits')),
+      ['rewrite', 'edits', 'edits', 'rewrite']);
+  }));
+});
+
+test('labelWritesIdle does not wait for a bulk flag sync between films', async () => {
+  const file = 'lumbar_9548.label.json';
+  const study = segmentedFilm('SP-9548', { labelFile: file, flags: ['cement'] });
+  wire([], NO_FILM);
+  const hold = heldSave();
+  const bridge = folderBridge({ [file]: { saved_at: STORED_AT, flags: [] } }, hold.onSave);
+  await withBridge(bridge, () => withStore(study, async () => {
+    assert.equal(await settledYet(labelWritesIdle()), true, 'nothing in flight: it resolves at once');
+    hold.armed = true;
+    // A bulk flag update yields before each film's turn with the latch free, as it does between two films: the update
+    // is running, but no write holds the latch.
+    const sync = syncRecordFlags([study.id]);
+    const idle = labelWritesIdle();
+    const settled = recordWritesSettled();
+    await hold.reached;
+    assert.equal(await settledYet(idle), true, 'the latch was free: it did not wait for the update');
+    assert.equal(await settledYet(settled), false, 'recordWritesSettled, by contrast, waits for the whole update');
+    // While a film's turn holds the latch, it waits for that turn.
+    const during = labelWritesIdle();
+    assert.equal(await settledYet(during), false, 'a turn holds the latch: it waits');
+    hold.release();
+    assert.deepEqual(await sync, { written: [study.id], failed: [] });
+    assert.equal(await settledYet(during), true, 'and resolves once the turn ends');
+    await settled;
+  }));
+});
+
+test('editorHoldsEdits: a stashed editor, or the open film in edit mode', async () => {
+  const study = segmentedFilm('SP-9549', { reviewedAt: null });
+  wire([], NO_FILM, { getPrediction: snapshotOf(lumbarGeometry()) });
+  await withBridge(labelBridge(), () => withStore(study, async () => {
+    assert.equal(editorHoldsEdits(getState(), study.id), false, 'open, not editing');
+    // A stash exists only when an editor with unsaved changes goes away, and enterLevelEditor returns at once unless
+    // the film is open on the Analysis screen.
+    setState({ openId: study.id, screen: 'analysis' });
+    await enterLevelEditor(study.id);
+    assert.equal(getState().editing, true, 'precondition: edit mode');
+    assert.equal(editorHoldsEdits(getState(), study.id), true, 'the open film in edit mode, nothing changed yet');
+    assert.equal(editorHoldsEdits(getState(), 'SP-0000'), false, 'a film that is not the open one');
+    toggleLevelVisible('T1');
+    setState({ openId: null, editing: false, levelEditor: null });
+    assert.equal(hasStashedEditor(study.id), true, 'precondition: stashed');
+    assert.equal(editorHoldsEdits(getState(), study.id), true, 'a stashed editor, with nothing open');
+    forgetLevelEditor(study.id);
+    assert.equal(editorHoldsEdits(getState(), study.id), false, 'forgotten: nothing holds it');
   }));
 });
