@@ -143,6 +143,10 @@ and HW25.
      hand;
   4. else none: the film is hand levels only.
 
+  (2026-12-14, the owner's gate) "The bundle film has one" means its study names that result: the bundle's
+  `prediction.json` has the prediction id the bundle's study names (absent read as absent on both sides, as P16 reads
+  this library's). A film placed by hand in the bundle has none, even when its folder carries an older run's file.
+
   Hand work from both sides is then merged over that base by one rule, and the mark, comment and flags follow their
   boxes. There is no newer-wins gate for a film the library already has. For a local film the new model failed on,
   this gives the agreed "comes in whole" result: the bundle's model result, the bundle's hand levels, and the bundle's

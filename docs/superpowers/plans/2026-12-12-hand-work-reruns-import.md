@@ -2218,6 +2218,23 @@ above.
   merged films the bundle's explicit Full spine region gives way to this library's Auto (HW14), so on 2 of them 5
   hand levels stay in the file but are not shown until Region is set to Full spine and the film is segmented again.
   That is put to the owner at the gate.
+- **2026-12-14, owner's gate.** Found at the hands-on test: the planner took a bundle entry's `prediction.json` as
+  "the bundle's model result" whenever the file was there. 5 of the 478 entries are films placed by hand in the bundle
+  (no prediction id, no model record) whose folder still carries an old run's sidecar (another prediction id; one run
+  empty, four cervical runs on lumbar films). With Model results from the bundle ticked, those 5 films lost this
+  library's new-model result to the stale run (its image, mask, qc and prediction id); their hand levels and marks
+  came through, the outline under them did not. Fix (owner: "only use model results a film actually shows"; HW13
+  "the bundle film has one" now says so): in `planMatched` the sidecar counts only when the bundle's study names it
+  (`predictionId` equal, absent read as null on both sides, as P16 reads this library's) and the study is not placed
+  by hand, and every decision and read there uses that result. So the 5 films keep this library's base with no
+  prediction placed and no prediction id patched; a film with no result here takes no base rather than the old run.
+  The add path is unchanged (an added film comes whole, its folder's files with it). Commits `77c7325` (fix),
+  `ef9f1e7` (4 tests: ticked over a film's own result, a sidecar of another id, no result here, the control),
+  and this one. Counts: unit 1533/1533 (was 1529; the 3 new tests failed on the base before the fix, the control
+  passed); smoke-bundle a 19/19, b 24/24, c 38/38, d 51/51, e 9/9. Not re-run: the owner's dry run (its base
+  counts, local 366 / none 13 / bundle 5 at the default options, may move). The 5 films already imported into the
+  test copy still hold the stale run, and the fix does not repair them: a fresh copy, or re-segmenting them, is the
+  way back (not tried).
 
 #### Rulings made during execution (39)
 

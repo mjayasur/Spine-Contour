@@ -254,6 +254,9 @@ newer-wins gate for the film as a whole.
    FW-7);
 5. else none: the film is hand levels only, and reads Hand-placed afterwards.
 
+The bundle's model result is the one its film shows: its study names that stored result (the same prediction id). A
+film placed by hand in the bundle has none, even when its folder still carries the `prediction.json` of an older run
+it never used, and neither does a film whose `prediction.json` is another run's (2026-12-14, the owner's gate).
 This library's base is its stored result, never the study's geometry, which already shows the film's own edits (P16).
 When the bundle's result is the base, its stored result is placed for the film (HW14), and the study takes the bundle's
 prediction id, region, anterior side, thumbnail and, when the bundle names one, view; a failure mark goes (P18). A film
