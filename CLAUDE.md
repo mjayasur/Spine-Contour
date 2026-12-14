@@ -1,11 +1,37 @@
 # Spine Contour
 
-**2026-12-10 release 1.9.1 (PR #91, fine-tuned lumbar and cervical landmark models; release PR open, not merged):**
-branch `ccr-88de433a-g0oqe2` restarted from `main` @ `baecedb` (v1.9.0), with PR #91's single commit `921de56` (from
-`mjayasur/Spine-Contour-region-research` `hrnet-finetune`) merged in unchanged by a merge commit, then `7b2c566` (a test
-fix) and the 1.9.1 release commit. PR #91 swaps `backend/weights/hrnet_landmarks.pt` (`2cc7f79…` -> `d5a0cb9…`) and
-`backend/onnx/cervical_anatomical_hrnet.onnx` with its sidecar (checkpoint `f2bb9e48…` -> `5222c134…`, still labelled
-epoch 16, four export parity checks); no code changes. Both CI jobs failed on
+**2026-12-14 release 1.10.0 (hand work survives re-runs and imports; release PR open, not merged):** branch
+`claude/hand-work-reruns` (worktree `.claude/worktrees/hand-work-reruns`) off `main` @ `34b2ffa` (v1.9.1), built
+subagent-driven by plan `docs/superpowers/plans/2026-12-12-hand-work-reruns-import.md` (Tasks 1–13; its `## Ledger`
+holds the rulings, 72 deferred minors, the counts, the dry runs, the rehearsal and the gate) from spec
+`docs/superpowers/specs/2026-12-12-hand-work-reruns-import-design.md` (HW1–HW26). Every run (Re-run, the run card, RUN
+WITH MARKS, Segment and the Find tab's new **Re-segment N selected**, which asks first after counting hand-edited
+films) reads the film's annotation file, keeps each level moved, placed or hidden by hand, takes every other level from
+the new model, measures once and rewrites the file with `saved_at` kept; the pure merge is
+`renderer/data/hand-merge.js`, the run core `segmentStudy` in `renderer/screens/analysis.js`. A bundle import merges a
+film the library already holds level by level over one model result (five boxes and a conflict choice;
+`renderer/data/bundle.js` `planImport`, the confirm's passes `renderer/data/import-merge.js`), instead of B4's
+newer-wins whole replacement; a reviewed film keeps its mark only while the levels nobody edited stay within 2 px, else
+To Review with the free-form `qc.review_moved` line. No record, store or bundle schema change. Counts: unit 1533/1533
+(1529 at the fix wave `47de50a`); at `47de50a` `smoke-resegment.mjs` 35/35, `smoke-bundle.mjs` a 19/19, b 24/24, c
+38/38, d 51/51, e 9/9 (again at `ef9f1e7`), `smoke-studies.mjs` 309/309, `smoke-levels.mjs` dom 202/202,
+`smoke-persist.mjs` 46/46 then 60/60. Rehearsal on a copy of the owner's re-segmented library (2300 films, the Dec 4
+bundle of 478): merged 384, flagged 94, 186 back in To Review, 768 s, every one of 3656 hand levels in its file. The
+owner's gate (2026-12-14, all five boxes ticked) found 5 hand-placed bundle films whose stale old-run `prediction.json`
+replaced this library's result under Model results; fixed by `77c7325` (tests `ef9f1e7`, `49ad268`, docs `a7c5771`;
+the bundle's result is the base only when its study names it and the film is not hand-placed), reviewed; the owner did
+not re-test and chose to release. Kept as told: an explicit bundle region does not replace this library's (9 films, 5
+hand levels hidden on 2), the toast's `back in To Review` counts never-reviewed films (M-FR-9), 384 films take about 13
+minutes. **Not run:** a packaged build or installer, macOS, a GPU run, the backend suite (no backend change), the
+owner's re-test of the fix, an import into the real library. Merging the release PR to `main` with a merge commit
+publishes v1.10.0.
+
+**2026-12-10 release 1.9.1 (PR #91, fine-tuned lumbar and cervical landmark models; RELEASED as v1.9.1: PR #92, merge
+`34b2ffa`):** branch `ccr-88de433a-g0oqe2` restarted from `main` @ `baecedb` (v1.9.0), with PR #91's single commit
+`921de56` (from `mjayasur/Spine-Contour-region-research` `hrnet-finetune`) merged in unchanged by a merge commit, then
+`7b2c566` (a test fix) and the 1.9.1 release commit. PR #91 swaps `backend/weights/hrnet_landmarks.pt` (`2cc7f79…` ->
+`d5a0cb9…`) and `backend/onnx/cervical_anatomical_hrnet.onnx` with its sidecar (checkpoint `f2bb9e48…` -> `5222c134…`,
+still labelled epoch 16, four export parity checks); no code changes. Both CI jobs failed on
 `test_checkpoint.py::test_hrnet_landmark_checkpoint_loads_and_emits_twenty_two_heatmaps`, which pins the checkpoint's
 `epoch` (1, now 12) after the model had loaded; `7b2c566` updates it. Read without torch (a restricted unpickler,
 nothing executed), the new lumbar checkpoint's `finetune_config` says: initialised from `2cc7f79…`, 16 epochs, lr 1e-5,
@@ -13,7 +39,8 @@ sampling 40% original, 22% annotated lumbar, 22% annotated full-spine, 16% Astra
 `validation` block and `val_px` are byte-identical to the previous checkpoint's (copied, not re-measured), so the test's
 `misses == 0` assertion checks copied numbers. The PR gives no accuracy figures; the release note says all of this. Unit
 1328/1328 (no desktop change). Not run here: backend pytest (no torch in this container), the smoke suites, anything on
-real films. Merging the release PR to `main` with a merge commit publishes v1.9.1 and marks PR #91 merged.
+real films. The release PR #92 was merged to `main` with a merge commit (`34b2ffa`, tagged `v1.9.1`), which published
+v1.9.1 and carries PR #91's commit `921de56`.
 
 **2026-12-10 release 1.9.0 (PR #89, the fine-tuned region detector and a wider neck crop; RELEASED as v1.9.0: PR #90,
 merge `baecedb`):** branch `ccr-88de433a-g0oqe2` restarted from `main` @ `5df84e0` (v1.8.0), with PR #89's single commit

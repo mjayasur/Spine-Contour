@@ -2042,11 +2042,11 @@ Run every suite from Git Bash with a fresh `SPINE_CONTOUR_USER_DATA` under `%TEM
 
 Not code. Prepare it, then hand it to the owner. Nothing is pushed.
 
-- [ ] **Step 1: Make a copy of the owner's library for testing.**
+- [x] **Step 1: Make a copy of the owner's library for testing.**
   1. Measure `%APPDATA%\spine-contour` first and tell the owner the size.
   2. Copy it into a scratch profile folder outside the worktree.
   3. Unzip `478 annotated or flagged for delete_CJW_12-4-26.zip` from G: into its own new, empty folder.
-- [ ] **Step 2: Dry-run the new planner on the copy (P24).** Read-only, in the way of the earlier dry run
+- [x] **Step 2: Dry-run the new planner on the copy (P24).** Read-only, in the way of the earlier dry run
   (`library-check/dry-run-import.mjs` in the session scratchpad: it takes `<renderer src> <userData> <bundle dir>`):
   import the worktree's `renderer/data/bundle.js` and build `planImport`'s inputs exactly as Task 10's
   `importBundleFrom` does. No new helper:
@@ -2067,7 +2067,7 @@ Not code. Prepare it, then hand it to the owner. Nothing is pushed.
   Call `planImport` with the default options. Record in the Ledger, as counts only (no film names): merge, flags
   only, add, skip by reason, conflicts, `markLost`, films with a bundle base, `bundleLevelsRefused` and unsaved. These
   are the numbers the checklist below uses in place of 384 / 94 / 45 / 18.
-- [ ] **Step 3: Launch the worktree build on the copy** (`SPINE_CONTOUR_USER_DATA` set to the copy) and give the owner this checklist (design §9), with Step 2's numbers:
+- [x] **Step 3: Launch the worktree build on the copy** (`SPINE_CONTOUR_USER_DATA` set to the copy) and give the owner this checklist (design §9), with Step 2's numbers:
   - Import the unzipped bundle. The prompt reads `Import from <folder>: <merge> to merge (<conflicts> conflicts) ·
     <flags> flags only · <add> to add · <skip> to skip.`, followed by ` The films stay in this folder, so keep it where
     it is.` when `<add>` > 0. This is Task 9's rule: each clause only when its Step 2 count is nonzero (` (1 conflict)`
@@ -2082,22 +2082,22 @@ Not code. Prepare it, then hand it to the owner. Nothing is pushed.
   - Tick a set and Re-segment. The closing message's counts (kept, back in To Review, skipped) match what you see.
   - During a long import, choose File > Exit (Cmd+Q on a Mac). The app stays open with `Wait for the import to finish.`,
     the import keeps going, and a Re-run afterwards works (the backend was not stopped).
-- [ ] **Step 4: Record the owner's answer in the Ledger.** Fixes go through their own task and commit. Re-run the affected suites, then ask again.
+- [x] **Step 4: Record the owner's answer in the Ledger.** Fixes go through their own task and commit. Re-run the affected suites, then ask again.
 
 ---
 
 ### Task 13: The release (only on the owner's say-so)
 
-- [ ] **Step 1:** `git fetch origin --tags`. Confirm the latest tag is still `v1.9.1`; if it moved, rebase onto
+- [x] **Step 1:** `git fetch origin --tags`. Confirm the latest tag is still `v1.9.1`; if it moved, rebase onto
   `origin/main` and re-run Tasks 11's suites.
-- [ ] **Step 2: Bump the version to 1.10.0.**
+- [x] **Step 2: Bump the version to 1.10.0.**
   - Update `package.json:3` and `renderer/data/version.js:2` together.
   - Add a `## 1.10.0` section at the top of `CHANGELOG.md`, ending with `[Release notes](docs/releases/1.10.0.md)`.
   - Write `docs/releases/1.10.0.md` in `docs/releases/1.9.1.md`'s layout: what changed, What is not known,
     Verification (the counts and what was not run, and "These are software checks, not clinical validation.") and
     Compatibility (no record or store schema change; `qc.review_moved` is new; older apps ignore it).
   - Add a dated head paragraph to `CLAUDE.md`, and fix the stale "release PR open, not merged" wording at `CLAUDE.md:3`.
-- [ ] **Step 3:** Run `node --test test/*.test.js`. Expected: PASS, including `test/version.test.js`.
+- [x] **Step 3:** Run `node --test test/*.test.js`. Expected: PASS, including `test/version.test.js`.
 - [ ] **Step 4: Commit.** Message: `chore: release 1.10.0`. Push the branch and open the PR only when the owner says so. There is no gh CLI here; the owner merges the PR in the browser, and that publishes.
 
 ---
@@ -2235,6 +2235,37 @@ above.
   counts, local 366 / none 13 / bundle 5 at the default options, may move). The 5 films already imported into the
   test copy still hold the stale run, and the fix does not repair them: a fresh copy, or re-segmenting them, is the
   way back (not tried).
+- **2026-12-14, owner's gate: result.** The owner ran the branch from source (before the fix, `91f6abc`) on a copy of
+  their library (2300 films, re-segmented with the 1.9.1 models on 2026-12-12) and imported the 2026-12-04 bundle (478
+  films; 384 with label records, 367 with hand levels) with all five boxes ticked, Model results from the bundle
+  included. They found a film that read Reviewed but showed no segmentation: the bug in the bullet above (5 films placed
+  entirely by hand in the bundle took an old run's `prediction.json` the film never showed as their model result,
+  replacing this library's new result; their hand levels and marks came through, the outline under them did not).
+  Fixed by `77c7325`, tests `ef9f1e7` and `49ad268` (the second from the fix's independent code review, which approved
+  the fix), docs `a7c5771`; unit 1533/1533 and smoke-bundle a 19/19, b 24/24, c 38/38, d 51/51, e 9/9 at `ef9f1e7`. In
+  the test copy the owner then re-segmented those 5 films with Re-segment: file reads confirm new model results, hand
+  levels and Reviewed marks kept, and the annotation files' `saved_at` unchanged (the bullet above's "not tried" way
+  back, now tried). The owner did not re-test the import after the fix and chose to release ("let's just move to
+  release"). A read-only dry run of the fixed planner on a fresh copy of the library (the bullet above's "not re-run"):
+  default options 384 to merge (base local 366, none 13, bundle 5, the same as on 2026-12-13), 94 flags only, 0
+  skipped; 194 stay Reviewed, 186 go to To Review, 4 never reviewed. With Model results ticked: base bundle 244, local
+  127, none 13; 377 stay Reviewed, 3 go to To Review, 4 never reviewed. Flags arrive on all 478 films (`94 flags only`
+  counts the films with no annotation file). Put to the owner and kept as they are, named in the release notes' limits:
+  (a) an explicit region set in the bundle (e.g. Full spine) is not taken over a film this library already holds: 9
+  films in the owner's bundle, on 2 of which 5 hand levels stay hidden until Region is set and the film is segmented
+  again (the levels stay in the annotation file; the rehearsal's finding, HW14); (b) the closing toast's `N back in To
+  Review` also counts films never reviewed in this library (M-FR-9); (c) an import of 384 films takes about 13 minutes
+  (rehearsal: 768 s), because every merged film with hand levels is measured again and every annotation file
+  rewritten, even when the bundle's own result is the base and its levels are unchanged (reusing the bundle's numbers
+  is planned later). Not run: a packaged build or installer, macOS, a GPU run of this branch, the owner's re-test of the
+  fix, an import into the owner's real library.
+- **2026-12-14, release 1.10.0 (Task 13).** `git fetch origin --tags`: the latest tag is still `v1.9.1`, `origin/main`
+  still `34b2ffa`, so no rebase. The release commit `chore: release 1.10.0`, on `49ad268`: `package.json` and
+  `renderer/data/version.js` at 1.10.0 (there is no `package-lock.json`), a `## 1.10.0` section in `CHANGELOG.md`,
+  `docs/releases/1.10.0.md`, the dated head paragraph in `CLAUDE.md` (and 1.9.1's marked released: PR #92, merge
+  `34b2ffa`), Task 12's and Task 13's ticks and this Ledger. Unit 1533/1533 on the release tree, `test/version.test.js`
+  included; no smoke suite re-run (no code change since `49ad268`). Nothing pushed: the push and the release PR (Step 4)
+  follow; merging it to `main` with a merge commit publishes v1.10.0.
 
 #### Rulings made during execution (39)
 

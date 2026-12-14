@@ -1,6 +1,6 @@
 {
   "name": "spine-contour",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "private": true,
   "description": "Automated measurements from radiographs.",
   "author": "Michael Jayasuriya",
