@@ -984,6 +984,114 @@ test('the base is the bundle\'s only when asked, else this library\'s, else the 
   assert.deepEqual(planFor('result').actions, [], 'a local base places nothing');
 });
 
+// (2026-12-14, the owner's gate) The bundle's model result is the one its film shows (HW13: "the bundle film has one"):
+// its study names that result. A bundle film placed by hand shows none, even when its folder still carries the
+// prediction.json of an old run it never used (on the owner's bundle: an empty run, and cervical runs on lumbar films).
+// The old run here has L1, L3 and L5 60 px off this library's result, so a level taken from it shows.
+const OLD_RUN = () => bundleModel('old-run', { geometry: lumbarResult({ moved: { L1: 60, L3: 60, L5: 60 } }) });
+// A bundle film placed by hand (isHandPlaced: no prediction id, no model record) with manual L2 and L4, carrying the
+// old run's sidecar. `study` goes over the bundle's study.json.
+const handPlacedWithOldRun = (study = {}) => entryFor('film', {
+  hash: HASH_A, record: withHand(labelRecord(day(12)), { L2: handBody(940, 600), L4: handBody(950, 1200) }),
+  prediction: true, model: OLD_RUN(),
+  study: {
+    predictionId: null, qc: { manual_edits: { landmarks: true, femoral: false } },
+    geometry: lumbarResult({ moved: { L2: 40, L4: 50 } }), measurements: MEASURED, ...study,
+  },
+});
+// The bundle's hand levels came in over the base, and every other level is the base's (`baseResult`), not the old run's.
+function assertHandOverBase(item, baseResult, label) {
+  assert.equal(item.levels.L2.source, 'annotator', label);
+  assert.deepEqual(item.levels.L2.geometry.superior, [[940, 600], [1140, 600]], `${label}: the bundle's L2`);
+  assert.equal(item.levels.L4.source, 'annotator', label);
+  assert.deepEqual(item.levels.L4.geometry.superior, [[950, 1200], [1150, 1200]], `${label}: the bundle's L4`);
+  if (baseResult) {
+    assert.deepEqual(item.levels.L3, { visible: true, source: 'model', geometry: levelsFromGeometry(baseResult).L3 }, `${label}: the base's L3`);
+  }
+}
+
+test('Model results ticked: a bundle film placed by hand keeps this library\'s result as the base, never its file\'s old run', () => {
+  const study = segmentedLocal('SP-1000');
+  const entry = handPlacedWithOldRun();
+  const options = { models: true };
+  const plan = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) }, options });
+  assert.equal(plan.merge.length, 1);
+  const [item] = plan.merge;
+  assert.equal(item.base, 'local', 'this library\'s own result stays');
+  assert.deepEqual(plan.actions, [], 'the old run\'s prediction.json is not placed');
+  assert.equal(Object.hasOwn(item.studyPatch, 'predictionId'), false, 'the study keeps its own prediction id');
+  assert.equal(item.carrier.predictionId, study.predictionId);
+  assert.deepEqual(item.qcBase, MODEL_QC, 'this library\'s qc, not the old run\'s');
+  assert.ok(item.projected, 'the hand levels are measured over the base');
+  assertHandOverBase(item, lumbarResult(), 'models ticked');
+
+  // The same bundle again, over the library this import produced, changes nothing (HW15).
+  const done = confirmedMerge(item, study);
+  const again = mergeOf(done.study, entry, {
+    localRecords: { 'SP-1000': okRecord(done.record) }, localFacts: { 'SP-1000': factsOf(study) }, options,
+  });
+  assert.deepEqual(again.skip, [{ fileName: 'film.png', reason: ALREADY }]);
+  assert.deepEqual([again.merge, again.flag, again.actions], [[], [], []]);
+});
+
+test('Model results ticked: a bundle sidecar whose prediction id is not the one its study names is never the base', () => {
+  // A model result in the bundle whose sidecar is another run's (a re-run's sidecar write that failed).
+  const entry = handPlacedWithOldRun({ predictionId: 'p-newer', qc: MODEL_QC });
+  const study = segmentedLocal('SP-1000');
+  for (const models of [true, false]) {
+    const plan = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) }, options: { models } });
+    const [item] = plan.merge;
+    assert.equal(item.base, 'local', `models ${models}`);
+    assert.deepEqual(plan.actions, [], `models ${models}: nothing placed`);
+    assert.equal(Object.hasOwn(item.studyPatch, 'predictionId'), false, `models ${models}`);
+    assertHandOverBase(item, lumbarResult(), `models ${models}`);
+  }
+  // A film with no result here has no base either: hand levels only.
+  const [none] = mergeOf(local('SP-1000'), entry, { localRecords: { 'SP-1000': MISSING }, options: { models: true } }).merge;
+  assert.equal(none.base, 'none');
+});
+
+test('a bundle film placed by hand gives a film with no result here no base, never its file\'s old run', () => {
+  const films = {
+    unsegmented: () => local('SP-1000'),
+    'failed, no stored result': () => local('SP-1000', { processingError: 'boom', processingErrorAt: day(3) }),
+  };
+  for (const [state, film] of Object.entries(films)) {
+    for (const options of [DEFAULT_IMPORT_OPTIONS, { models: true }]) {
+      const label = `${state}, models ${options.models}`;
+      const plan = mergeOf(film(), handPlacedWithOldRun(), { localRecords: { 'SP-1000': MISSING }, options });
+      assert.equal(plan.merge.length, 1, label);
+      const [item] = plan.merge;
+      assert.equal(item.base, 'none', label);
+      assert.deepEqual(plan.actions, [], `${label}: the old run's prediction.json is not placed`);
+      assert.equal(item.carrier.predictionId, null, label);
+      assert.deepEqual(item.studyPatch, { processingError: null, processingErrorAt: null, predictionId: null },
+        `${label}: the film reads placed by hand, as it did in the bundle`);
+      assert.equal(item.modelInfo.name, 'none', `${label}: no model record`);
+      assertHandOverBase(item, null, label);
+    }
+  }
+});
+
+test('a bundle sidecar the study names is the base when Model results is ticked, a result from before v1.0.10 included', () => {
+  // (The control for the three tests above; 'the base is the bundle\'s only when asked...' pins the same for p-film.)
+  const study = segmentedLocal('SP-1000');
+  const handRecord = withHand(labelRecord(day(12)), { L2: handBody(940, 600) });
+  for (const [label, predictionId] of [['the same prediction id', 'old-run'], ['before v1.0.10: no id on either side, a model record', null]]) {
+    const entry = entryFor('film', { hash: HASH_A, record: handRecord, prediction: true, model: bundleModel(predictionId) });
+    assert.equal(entry.study.predictionId, predictionId, label);
+    assert.deepEqual(entry.study.qc, MODEL_QC, label);
+    const plan = mergeOf(study, entry, { localRecords: { 'SP-1000': MISSING }, localFacts: { 'SP-1000': factsOf(study) }, options: { models: true } });
+    const [item] = plan.merge;
+    assert.equal(item.base, 'bundle', label);
+    assert.deepEqual(plan.actions.map(action => action.prediction), ['prediction.json'], label);
+    assert.equal(item.studyPatch.predictionId, predictionId, label);
+    // With Model results unticked, a film with no result here still takes it.
+    const fresh = mergeOf(local('SP-1000'), entry, { localRecords: { 'SP-1000': MISSING } });
+    assert.equal(fresh.merge[0].base, 'bundle', `${label}, unticked, no result here`);
+  }
+});
+
 test('a hand level on one side only is taken from that side', () => {
   const study = segmentedLocal('SP-1000', { shows: lumbarResult({ moved: { L4: 30 } }) });
   const entry = entryFor('film', { hash: HASH_A, record: withHand(labelRecord(day(12)), { L2: handBody(940, 600, 900) }) });
