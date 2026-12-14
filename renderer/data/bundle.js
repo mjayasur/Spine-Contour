@@ -159,7 +159,8 @@ const CALIBRATION_FILE = 'calibration.json';
 /**
  * (Plan 2026-12-12 Task 9; design §3) The import prompt's options: `levels` takes the bundle's hand-edited levels,
  * `marks` its review marks, `comments` its comments, `flags` its flags; `models` makes the bundle's stored result the
- * base wherever it has one (replacing this library's); `conflict` settles a level edited on both sides: `'newer'`,
+ * base wherever its film shows one (replacing this library's; planMatched: a film placed by hand shows none);
+ * `conflict` settles a level edited on both sides: `'newer'`,
  * `'library'` (this library's, P21) or `'bundle'`.
  */
 export const DEFAULT_IMPORT_OPTIONS = Object.freeze({ levels: true, marks: true, comments: true, flags: true, models: false, conflict: 'newer' });
@@ -371,7 +372,13 @@ function planMatched({ entry, study, local, read, facts, options, inUse }) {
   const localRecord = read?.status === 'ok' ? read.record : null;
   const bundleRecord = isObject(entry.record) ? entry.record : null;
   const bundleUsable = bundleRecord !== null && recordProblem(bundleRecord) === null;
-  const model = isObject(entry.model) ? entry.model : null;
+  // (2026-12-14, the owner's gate; HW13 "the bundle film has one") The bundle's model result is the one its film shows:
+  // its stored result counts only when the bundle's study names it (the prediction id equal, absent read as null on both
+  // sides, as P16 reads this library's). A film placed by hand in the bundle shows none, even when its folder still
+  // carries the prediction.json of an old run it never used.
+  const sidecar = isObject(entry.model) ? entry.model : null;
+  const model = sidecar !== null && !isHandPlaced(study) && (sidecar.predictionId ?? null) === (study.predictionId ?? null)
+    ? sidecar : null;
   const stored = facts?.status === 'damaged' ? null : facts?.geometry ?? null;
 
   // Step 3's hand levels, each side's heads with the circle each hidden one hid (P13).
