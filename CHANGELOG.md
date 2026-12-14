@@ -17,7 +17,7 @@
   `Re-ran segmentation. Your 2 hand-edited levels were kept; the film stays reviewed.`
 - **A run never goes over hand work it cannot see.** A film with unsaved edits (Re-run refuses it with `Save or discard
   this film's edits before re-running.`, and its button is disabled with that title while the film's editor holds
-  unsaved changes), a film whose annotation file is damaged, and a film whose hand levels fall outside the new image
+  unsaved changes left by opening another study), a film whose annotation file is damaged, and a film whose hand levels fall outside the new image
   are skipped and named, each keeping its previous result.
 - **Re-segment N selected** on the Find tab, beside Segment, re-runs every ticked film, the segmented ones included. It
   counts the ticked films with hand-edited levels and asks first in the bar (`Re-segment 40 films with the current
@@ -34,8 +34,8 @@
   comment comes in when the film has none here, else the newer one wins; flags merge as before. Each merged film's
   annotation file is rebuilt to describe it. Skipped films are named with their reason (being edited, annotation file
   damaged, hand levels outside the image, its saved segmentation missing or unreadable, malformed, already in the
-  library), and so is every film that took none of the bundle's levels and every film that failed during the import
-  itself (`not merged`). Importing the same bundle again finds nothing to merge.
+  library), and so is every film that took none of the bundle's levels; films that fail during the import itself are
+  counted under `not merged`, the first five named with their reasons. Importing the same bundle again finds nothing to merge.
 - **While an import runs** the bar reads `Merging N of M…`, then `Writing N of M…`. Closing the window or File > Exit
   is refused with `Wait for the import to finish.`, and Re-run, Edit, Save edits, Mark reviewed, the Region and
   Orientation selects, Segment, Re-segment and remembering a scale on the Calibration screen wait for it.
