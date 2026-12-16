@@ -175,7 +175,7 @@ def main() -> int:
         parser.error("--config and --output are required")
     arguments.output.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(json.loads(arguments.config.read_text()), arguments.output)
+        result = run(json.loads(arguments.config.read_text(encoding="utf-8")), arguments.output)
     except common.Cancelled:
         common.emit("cancelled")
         return 2

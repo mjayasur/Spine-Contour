@@ -165,7 +165,7 @@ def load(items: list[dict]) -> tuple[list[Film], list[dict]]:
             skip("the film file is missing")
             continue
         try:
-            record = json.loads(Path(item["label"]).read_text())
+            record = json.loads(Path(item["label"]).read_text(encoding="utf-8"))
         except (OSError, ValueError, KeyError, TypeError):
             skip("the label record could not be read")
             continue
