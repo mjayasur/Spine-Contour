@@ -1,0 +1,17 @@
+# The optional training runtime (Model training tab). Never part of the desktop
+# inference runtime: the app installs these into its own environment on demand,
+# with the PyTorch build chosen for the machine (CPU, Apple Silicon or a CUDA version).
+numpy
+opencv-python-headless
+Pillow
+pydicom
+scipy
+onnxruntime==1.24.4
+onnx==1.21.0
+# A range, so an older CUDA build can resolve to the newest PyTorch that still ships for it.
+torch>=2.6,<2.12
+torchvision>=0.21,<0.27
+timm==1.0.27
+segmentation-models-pytorch==0.5.0
+# The region detector only.
+ultralytics>=8.4.39,<8.5

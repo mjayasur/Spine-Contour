@@ -45,4 +45,19 @@ contextBridge.exposeInMainWorld('spineContour', {
   // Electron >= 32 removed File.path; this is the sanctioned replacement, and File objects
   // cross the context bridge. Used by the Studies dropzone so a dropped film keeps a real path.
   pathForFile: (file) => webUtils.getPathForFile(file),
+  // (Model training tab) see training-manager.cjs. Every call resolves the manager's whole status.
+  trainingStatus: () => ipcRenderer.invoke('training-status'),
+  trainingInstall: (backend) => ipcRenderer.invoke('training-install', backend),
+  trainingDownloadBase: (target) => ipcRenderer.invoke('training-download-base', target),
+  trainingImportBase: (target) => ipcRenderer.invoke('training-import-base', target),
+  trainingStart: (request) => ipcRenderer.invoke('training-start', request),
+  trainingCancel: () => ipcRenderer.invoke('training-cancel'),
+  trainingActivate: (target, runId) => ipcRenderer.invoke('training-activate', target, runId),
+  trainingDeleteRun: (runId) => ipcRenderer.invoke('training-delete-run', runId),
+  trainingOpenFolder: () => ipcRenderer.invoke('training-open-folder'),
+  onTrainingChanged: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('training-changed', listener);
+    return () => ipcRenderer.removeListener('training-changed', listener);
+  },
 });

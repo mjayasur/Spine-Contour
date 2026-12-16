@@ -4,6 +4,7 @@ import { render as renderLanding } from './screens/landing.js';
 import { render as renderWorkspace } from './screens/workspace.js';
 import { render as renderStudies } from './screens/studies.js';
 import { render as renderAnalysis } from './screens/analysis.js';
+import { render as renderTraining } from './screens/training.js';
 import { render as renderSidebar, updateProcessing } from './components/sidebar.js';
 import { render as renderToast } from './components/toast.js';
 
@@ -12,6 +13,7 @@ const SCREENS = {
   workspace: renderWorkspace,
   studies: renderStudies,
   analysis: renderAnalysis,
+  training: renderTraining,
 };
 
 // ---------------------------------------------------------------------------

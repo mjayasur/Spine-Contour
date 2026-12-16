@@ -13,13 +13,15 @@ import numpy as np
 import onnxruntime as ort
 
 try:
-    from . import region_detector, runtime
+    from . import model_overrides, region_detector, runtime
 except ImportError:
+    import model_overrides
     import region_detector
     import runtime
 
 
-MODEL_DIR = Path(__file__).resolve().parent / "onnx"
+# A fine-tuned detector the person activated replaces the bundled one (model_overrides.py).
+MODEL_DIR = model_overrides.directory("crop_detector", Path(__file__).resolve().parent / "onnx")
 GRAPH = MODEL_DIR / "crop_detector.onnx"
 METADATA = MODEL_DIR / "crop_detector.json"
 

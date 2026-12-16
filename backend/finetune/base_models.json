@@ -1,0 +1,32 @@
+{
+  "lumbar_landmarks": {
+    "file": "hrnet_landmarks.pt",
+    "sha256": "d5a0cb9845727b9efc6af04c4c783367882368cee796ea5ad15eb315dc3baf0e",
+    "megabytes": 122,
+    "url": "https://media.githubusercontent.com/media/Feches/Spine-Contour/v1.9.1/backend/weights/hrnet_landmarks.pt"
+  },
+  "s1": {
+    "file": "s1_keypointrcnn.pt",
+    "sha256": "2d54fe9f26f2d9bd1f1968b5bfa43c1b6fce5d87aaff8ed495ec5312c7cfc685",
+    "megabytes": 226,
+    "url": "https://media.githubusercontent.com/media/Feches/Spine-Contour/v1.9.1/backend/weights/s1_keypointrcnn.pt"
+  },
+  "femoral": {
+    "file": "femoral_unet.pt",
+    "sha256": "4697c31fb39a7c31ac58e7a75c19e4cefebedb8e0a6fdb82e042e90190108779",
+    "megabytes": 93,
+    "url": "https://media.githubusercontent.com/media/Feches/Spine-Contour/v1.9.1/backend/weights/femoral_unet.pt"
+  },
+  "cervical_landmarks": {
+    "file": "cervical_anatomical_hrnet.pt",
+    "sha256": "656e54178d3be8929104147021c5c58b12c89e56ea7549bf8de9d5bd5b6aee24",
+    "megabytes": 158,
+    "url": null
+  },
+  "region": {
+    "file": "crop_detector.pt",
+    "sha256": "b3424191cf59d5b21d4aa8710c7837bcc43e8339fe6c5b3807040e6577f4dcf8",
+    "megabytes": 19,
+    "url": null
+  }
+}

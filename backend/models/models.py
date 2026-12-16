@@ -21,8 +21,9 @@ import onnxruntime as ort
 ort.disable_telemetry_events()
 
 try:
-    from .. import processors, runtime
+    from .. import model_overrides, processors, runtime
 except ImportError:
+    import model_overrides
     import processors
     import runtime
 
@@ -194,7 +195,8 @@ def session_options(policy):
 def _load_model(kind, policy):
     if kind not in MODEL_NAMES:
         raise ValueError(f"unknown model kind: {kind}")
-    path = ONNX_DIRECTORY / f"{kind}.onnx"
+    # A fine-tuned graph the person activated replaces the bundled one (model_overrides.py).
+    path = model_overrides.directory(kind, ONNX_DIRECTORY) / f"{kind}.onnx"
     if not path.is_file():
         raise FileNotFoundError(f"Missing ONNX model: {path}. Run python tools/export_onnx.py before starting the development app.")
     _, low_memory, adapter = policy
@@ -305,7 +307,7 @@ _GRAPHS_BY_MODEL = {
 def _graph_version(kind):
     """The export's onnx_sha256 from its sidecar, or None. Reads the metadata only; no graph is loaded."""
     try:
-        digest = json.loads((ONNX_DIRECTORY / f"{kind}.json").read_text())["onnx_sha256"]
+        digest = json.loads((model_overrides.directory(kind, ONNX_DIRECTORY) / f"{kind}.json").read_text())["onnx_sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return digest if isinstance(digest, str) and digest else None

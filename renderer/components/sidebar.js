@@ -21,6 +21,8 @@ const ICONS = {
   studies: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="4" width="14" height="4" rx="2"></rect><rect x="5" y="10" width="14" height="4" rx="2"></rect><rect x="5" y="16" width="14" height="4" rx="2"></rect></svg>',
   settings: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8 H19.5"></path><circle cx="9.5" cy="8" r="2.6" fill="var(--well)"></circle><path d="M4 16 H19.5"></path><circle cx="15" cy="16" r="2.6" fill="var(--well)"></circle></svg>',
   docs: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5.5 C10 4 6.8 4 4.5 5 V18.5 C6.8 17.5 10 17.5 12 19 C14 17.5 17.2 17.5 19.5 18.5 V5 C17.2 4 14 4 12 5.5 Z"></path><path d="M12 5.5 V19"></path></svg>',
+  // (Model training tab) a rising curve with its end point.
+  training: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5 H20"></path><path d="M4.5 16 C9 15.5 11 11.5 13.5 9 C15 7.5 16.5 6.8 18 6.5"></path><circle cx="18.6" cy="6.4" r="1.9" fill="var(--well)"></circle></svg>',
   // The collapsed sidebar's open-study button (2026-09-12): one film, not the list's three bars.
   study: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3.5" width="14" height="17" rx="2"></rect><path d="M8.5 8.5 H15.5"></path><path d="M8.5 12 H15.5"></path><path d="M8.5 15.5 H12.5"></path></svg>',
 };
@@ -245,6 +247,11 @@ export function render(state) {
       icon: ICONS.workspace, label: 'Image calibration',
       active: state.screen === 'calibration', collapsed,
       onClick: () => setState({ screen: 'calibration' }),
+    }),
+    navRow({
+      icon: ICONS.training, label: 'Model training',
+      active: state.screen === 'training', collapsed,
+      onClick: () => setState({ screen: 'training' }),
     }),
     navRow({
       icon: ICONS.settings,

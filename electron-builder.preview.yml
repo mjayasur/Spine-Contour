@@ -15,6 +15,7 @@ files:
   - index.html
   - main.js
   - backend-client.cjs
+  - training-manager.cjs
   - calibration-io.js
   - preload.js
   - store-io.js
@@ -29,6 +30,16 @@ extraResources:
     to: backend-runtime
     filter:
       - "**/*"
+  # (Model training tab) the trainer's Python sources, run by the optional training runtime.
+  - from: backend
+    to: training-src/backend
+    filter:
+      - "*.py"
+      - "models/*.py"
+      - "finetune/*.py"
+      - "finetune/*.json"
+      - "onnx/crop_detector.json"
+      - "requirements-training.txt"
 
 # Injected into the packaged package.json. main.js reads buildChannel to decide
 # whether to brand the window as a preview build. productName is what Electron's

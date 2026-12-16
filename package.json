@@ -27,6 +27,7 @@
       "index.html",
       "main.js",
       "backend-client.cjs",
+      "training-manager.cjs",
       "calibration-io.js",
       "preload.js",
       "store-io.js",
@@ -42,6 +43,18 @@
         "to": "backend-runtime",
         "filter": [
           "**/*"
+        ]
+      },
+      {
+        "from": "backend",
+        "to": "training-src/backend",
+        "filter": [
+          "*.py",
+          "models/*.py",
+          "finetune/*.py",
+          "finetune/*.json",
+          "onnx/crop_detector.json",
+          "requirements-training.txt"
         ]
       }
     ],

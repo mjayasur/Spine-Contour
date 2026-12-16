@@ -253,3 +253,19 @@ export async function demoStudiesHidden() { return invoke('demoStudiesHidden'); 
 // (2026-09-10, studies-table spec 9) true when the preference was written; false when the main
 // process refused (a packaged build). The persistence-disabled guard applies, as it did to hiding.
 export async function setDemoStudiesHidden(hidden) { assertWritable(); return invoke('setDemoStudiesHidden', hidden); }
+
+// (Model training tab) The optional training runtime and its runs; see training-manager.cjs. Each call resolves the
+// manager's whole status. Starting a run reads films and label records and writes only under userData/training, so
+// it is not gated on persistence; switching the model in use is.
+export async function trainingStatus() { return invoke('trainingStatus'); }
+export async function trainingInstall(backend) { return invoke('trainingInstall', backend); }
+export async function trainingDownloadBase(target) { return invoke('trainingDownloadBase', target); }
+export async function trainingImportBase(target) { return invoke('trainingImportBase', target); }
+export async function trainingStart(request) { return invoke('trainingStart', request); }
+export async function trainingCancel() { return invoke('trainingCancel'); }
+export async function trainingActivate(target, runId) { return invoke('trainingActivate', target, runId); }
+export async function trainingDeleteRun(runId) { return invoke('trainingDeleteRun', runId); }
+export async function trainingOpenFolder() { return invoke('trainingOpenFolder'); }
+export function onTrainingChanged(callback) {
+  return getBridge()?.onTrainingChanged?.(callback) ?? (() => {});
+}
